@@ -1,0 +1,19 @@
+# Rust & Tauri build outputs (src-tauri/Cargo.lock is intentionally tracked)
+target/
+dist/
+src-tauri/gen/
+
+# Private local specifications and playbooks
+SPEC.md
+WORKFLOW.md
+
+# Local environment and secret files
+.env
+.env.*
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*.swo

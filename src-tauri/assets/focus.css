@@ -1,0 +1,87 @@
+/*
+ * DuskBox Dual-Endpoint Stylesheet (v0.1.0)
+ *
+ * Injected ONLY by assets/init.js when:
+ *   1. window.top === window.self (never subframes)
+ *   2. Safe Mode is OFF
+ *   3. Origin is:
+ *      - https://www.messenger.com -> Section 1 ONLY (outer scrollbar fix; zero UI hiding)
+ *      - https://www.facebook.com/messages* or https://web.facebook.com/messages*
+ *        -> Section 1 + Section 2 (outer scrollbar fix + banner/56px header reclaim)
+ */
+
+/* Section 1 (Primary + Fallback): High-specificity outer-viewport scrollbar suppression */
+html,
+body,
+html#facebook,
+html#facebook[class],
+html[id][class],
+html#facebook body,
+html#facebook body[class],
+body > div[id^="mount_0_0"] {
+  overflow: hidden !important;
+  overflow-y: hidden !important;
+  scrollbar-width: none !important;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+html#facebook::-webkit-scrollbar,
+html#facebook[class]::-webkit-scrollbar,
+html[id][class]::-webkit-scrollbar,
+html#facebook body::-webkit-scrollbar,
+html#facebook body[class]::-webkit-scrollbar,
+body > div[id^="mount_0_0"]::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+/* === DUSKBOX_FACEBOOK_FALLBACK_ONLY === */
+
+/* Section 2 (Facebook Fallback Only): Hide global 56px top bar & reclaim full height */
+div[role="banner"] {
+  display: none !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+:root,
+html,
+body,
+.__fb-light-mode,
+.__fb-dark-mode {
+  --header-height: 0px !important;
+}
+
+html,
+body,
+html#facebook,
+html#facebook body {
+  height: 100vh !important;
+  max-height: 100vh !important;
+  min-height: 100vh !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+body div:has(div[role="main"]),
+div[role="main"],
+div:has(> div[role="main"]) > div[role="navigation"],
+div:has(> div[role="main"]) > div:has(> div[role="navigation"]) {
+  top: 0 !important;
+  margin-top: 0 !important;
+  padding-top: 0 !important;
+  min-height: 100vh !important;
+  height: 100vh !important;
+  max-height: 100vh !important;
+  box-sizing: border-box !important;
+}
+
+/* Do-Not-Harm: Keep E2EE PIN modals, 2FA prompts, call overlays, and lightboxes untouched */
+div[role="dialog"],
+div[role="alertdialog"] {
+  visibility: visible !important;
+  pointer-events: auto !important;
+}
