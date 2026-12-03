@@ -1,18 +1,35 @@
 pub mod nav_gate;
+pub mod platform_win;
 pub mod tray;
 pub mod unread;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_window_state::{StateFlags, WindowExt};
 use url::Url;
 
 use crate::nav_gate::{MESSENGER_URL, NavAction};
 use crate::tray::{AppState, MAIN_WINDOW_LABEL};
 
+/// CLI flag passed by Windows autostart to launch DuskBox silently in the system tray.
+pub const MINIMIZED_ARG: &str = "--minimized";
+
 const FOCUS_CSS: &str = include_str!("../assets/focus.css");
 const INIT_JS_TEMPLATE: &str = include_str!("../assets/init.js");
 const FOCUS_CSS_PLACEHOLDER: &str = "__DUSKBOX_FOCUS_CSS__";
+
+/// Returns `true` if the CLI arguments contain an exact `--minimized` flag.
+#[must_use]
+pub fn has_minimized_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| arg.as_ref() == MINIMIZED_ARG)
+}
 
 /// Pure side-effect plan for `on_new_window`; every branch denies unmanaged popups.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +91,11 @@ fn open_external_url(app: &AppHandle, target: &Url) {
     }
 }
 
+/// Consumes the one-shot offline fallback gate only when navigating to the exact local fallback URL.
+fn consume_offline_fallback_gate(url: &Url, gate: &AtomicBool) -> bool {
+    nav_gate::is_local_fallback_url(url) && gate.swap(false, Ordering::AcqRel)
+}
+
 fn handle_navigation_decision(app: &AppHandle, action: NavAction) -> bool {
     match action {
         NavAction::Allow => true,
@@ -124,11 +146,21 @@ fn handle_new_window_decision(
 pub fn run() {
     let builder = tauri::Builder::default()
         // Register single-instance plugin FIRST so second launches focus the running window.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tray::show_and_focus_main(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !has_minimized_arg(&args) {
+                tray::show_and_focus_main(app);
+            }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(tray::window_state_flags())
+                .skip_initial_state(MAIN_WINDOW_LABEL)
+                .build(),
+        )
         .setup(|app| {
+            let start_minimized = has_minimized_arg(std::env::args());
+
             app.manage(AppState::default());
 
             let app_handle = app.handle().clone();
@@ -141,45 +173,80 @@ pub fn run() {
             let nav_handle = app_handle.clone();
             let popup_handle = app_handle.clone();
 
-            WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::External(start_url))
-                .title("DuskBox")
-                .inner_size(1200.0, 820.0)
-                .min_inner_size(420.0, 560.0)
-                .data_directory(webview_data_dir)
-                .disable_drag_drop_handler()
-                .initialization_script(&init_script)
-                .on_navigation(move |url| {
-                    let action = nav_gate::decide_navigation(url);
-                    handle_navigation_decision(&nav_handle, action)
-                })
-                .on_new_window(move |url, _features| {
-                    let action = nav_gate::decide_navigation(&url);
-                    handle_new_window_decision(&popup_handle, &url, action)
-                })
-                .on_document_title_changed(|window, title| {
-                    let has_unread = unread::has_unread(&title);
-                    tray::set_unread_indicator(window.app_handle(), has_unread);
-                })
-                .on_page_load(|window, payload| {
-                    if matches!(
-                        payload.event(),
-                        PageLoadEvent::Started | PageLoadEvent::Finished
-                    ) {
-                        tray::sync_safe_mode_to_window(&window);
-                    }
-                })
-                .build()?;
+            let window =
+                WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::External(start_url))
+                    .title("DuskBox")
+                    .inner_size(1200.0, 820.0)
+                    .min_inner_size(420.0, 560.0)
+                    .visible(false)
+                    .data_directory(webview_data_dir)
+                    .disable_drag_drop_handler()
+                    .initialization_script(&init_script)
+                    .on_navigation(move |url| {
+                        let allow_fallback = nav_handle.try_state::<AppState>().is_some_and(|s| {
+                            consume_offline_fallback_gate(url, &s.allow_offline_fallback)
+                        });
+                        let action = nav_gate::decide_navigation_with_fallback(url, allow_fallback);
+                        handle_navigation_decision(&nav_handle, action)
+                    })
+                    .on_new_window(move |url, _features| {
+                        let action = nav_gate::decide_navigation(&url);
+                        handle_new_window_decision(&popup_handle, &url, action)
+                    })
+                    .on_document_title_changed(|window, title| {
+                        let has_unread = unread::has_unread(&title);
+                        tray::set_unread_indicator(window.app_handle(), has_unread);
+                    })
+                    .on_page_load(|window, payload| {
+                        if matches!(
+                            payload.event(),
+                            PageLoadEvent::Started | PageLoadEvent::Finished
+                        ) {
+                            tray::sync_safe_mode_to_window(&window);
+                        }
+                    })
+                    .build()?;
+
+            platform_win::install_offline_navigation_handler(&window);
+
+            if start_minimized {
+                // Restore size & monitor-checked position while keeping the window hidden.
+                // Full state (including maximized) is deferred until the user first opens DuskBox
+                // so maximizing on Windows never pops up a hidden window during silent startup.
+                if let Err(err) = window.restore_state(StateFlags::SIZE | StateFlags::POSITION) {
+                    eprintln!("DuskBox: failed to pre-restore window geometry: {err}");
+                }
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.pending_state_restore.store(true, Ordering::Release);
+                }
+                tray::schedule_low_memory_mode(&app_handle);
+            } else {
+                if let Err(err) = window.restore_state(tray::window_state_flags()) {
+                    eprintln!("DuskBox: failed to restore window state: {err}");
+                }
+                if let Err(err) = window.show() {
+                    eprintln!("DuskBox: failed to show main window on startup: {err}");
+                }
+                if let Err(err) = window.set_focus() {
+                    eprintln!("DuskBox: failed to focus main window on startup: {err}");
+                }
+            }
 
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == MAIN_WINDOW_LABEL
-                && let WindowEvent::CloseRequested { api, .. } = event
-            {
-                api.prevent_close();
-                if let Err(err) = window.hide() {
-                    eprintln!("DuskBox: failed to hide window to tray: {err}");
+            if window.label() != MAIN_WINDOW_LABEL {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    tray::hide_to_tray(window.app_handle());
                 }
+                WindowEvent::ThemeChanged(_) => {
+                    tray::refresh_tray_theme(window.app_handle());
+                }
+                _ => {}
             }
         });
 
@@ -192,6 +259,31 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimized_arg_detection_matches_only_exact_flag() {
+        assert!(has_minimized_arg(["duskbox.exe", "--minimized"]));
+        assert!(has_minimized_arg(["--minimized"]));
+        assert!(has_minimized_arg(["duskbox.exe", "--other", "--minimized"]));
+        assert!(has_minimized_arg([
+            r"C:\Program Files\DuskBox\duskbox.exe",
+            "--minimized"
+        ]));
+        assert!(has_minimized_arg([
+            r"C:\Users\Jöhn Doe\AppData\Local\DuskBox\duskbox.exe",
+            "--minimized"
+        ]));
+
+        assert!(!has_minimized_arg::<[&str; 0], &str>([]));
+        assert!(!has_minimized_arg(["duskbox.exe"]));
+        assert!(!has_minimized_arg([
+            r"C:\Program Files\DuskBox\duskbox.exe"
+        ]));
+        assert!(!has_minimized_arg(["duskbox.exe", "minimized"]));
+        assert!(!has_minimized_arg(["duskbox.exe", "--minimized=true"]));
+        assert!(!has_minimized_arg(["duskbox.exe", "--MINIMIZED"]));
+        assert!(!has_minimized_arg(["duskbox.exe", "--minimized-tray"]));
+    }
 
     #[test]
     fn new_window_never_spawns_unmanaged_popup_and_routes_allow_to_main() {
@@ -286,5 +378,83 @@ mod tests {
     fn js_string_encoder_escapes_special_characters() {
         let encoded = encode_js_string_literal("a\"b\\c\n<script>\u{2028}");
         assert_eq!(encoded, "\"a\\\"b\\\\c\\n\\u003cscript\\u003e\\u2028\"");
+    }
+
+    #[test]
+    fn offline_fallback_gate_is_one_shot_and_blocks_unarmed_or_spoofed_urls() {
+        let fallback_url = Url::parse(nav_gate::OFFLINE_FALLBACK_URL)
+            .unwrap_or_else(|err| panic!("offline fallback URL must parse: {err}"));
+        let spoofed_https = Url::parse("https://tauri.localhost/")
+            .unwrap_or_else(|err| panic!("URL must parse: {err}"));
+        let external_url = Url::parse("https://example.com/")
+            .unwrap_or_else(|err| panic!("URL must parse: {err}"));
+
+        // Unarmed gate fails closed.
+        let gate = AtomicBool::new(false);
+        assert!(!consume_offline_fallback_gate(&fallback_url, &gate));
+        assert_eq!(
+            nav_gate::decide_navigation_with_fallback(&fallback_url, false),
+            NavAction::Block
+        );
+
+        // Armed gate allows exactly one navigation to `http://tauri.localhost/` and resets itself.
+        gate.store(true, Ordering::Release);
+        assert!(!consume_offline_fallback_gate(&spoofed_https, &gate));
+        assert!(!consume_offline_fallback_gate(&external_url, &gate));
+        assert!(consume_offline_fallback_gate(&fallback_url, &gate));
+        assert!(!gate.load(Ordering::Acquire));
+        assert!(
+            !consume_offline_fallback_gate(&fallback_url, &gate),
+            "second navigation to local fallback must fail closed without re-arming"
+        );
+    }
+
+    #[test]
+    fn offline_fallback_html_is_zero_js_and_retries_primary_messenger() {
+        let html = include_str!("../../ui/index.html");
+        let lower = html.to_ascii_lowercase();
+
+        assert!(
+            !lower.contains("<script"),
+            "ui/index.html must contain zero JavaScript"
+        );
+        assert!(
+            !html.contains("__TAURI__") && !html.contains("invoke("),
+            "ui/index.html must contain zero Tauri IPC references"
+        );
+        assert!(
+            html.contains(&format!("href=\"{MESSENGER_URL}\"")),
+            "ui/index.html Retry button must link directly to MESSENGER_URL"
+        );
+
+        // Offline page title must never trigger a false unread indicator in the tray.
+        let title_start = lower
+            .find("<title>")
+            .unwrap_or_else(|| panic!("ui/index.html must define a <title>"))
+            + "<title>".len();
+        let title_end = lower[title_start..]
+            .find("</title>")
+            .unwrap_or_else(|| panic!("ui/index.html <title> must be closed"))
+            + title_start;
+        let title = &html[title_start..title_end];
+        assert!(
+            !unread::has_unread(title),
+            "offline page title {title:?} must not trigger unread indicator"
+        );
+    }
+
+    #[test]
+    fn init_js_excludes_link_shims_and_local_fallback_from_allowlist() {
+        for forbidden_host in [
+            "tauri.localhost",
+            "l.messenger.com",
+            "l.facebook.com",
+            "lm.facebook.com",
+        ] {
+            assert!(
+                !INIT_JS_TEMPLATE.contains(forbidden_host),
+                "init.js must never allowlist {forbidden_host} so clicks route through Rust nav_gate"
+            );
+        }
     }
 }

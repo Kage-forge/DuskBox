@@ -6,6 +6,7 @@ src-tauri/gen/
 # Private local specifications and playbooks
 SPEC.md
 WORKFLOW.md
+.agents/launch_context.md
 
 # Local environment and secret files
 .env

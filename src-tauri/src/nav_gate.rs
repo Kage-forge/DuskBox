@@ -6,6 +6,12 @@ pub const MESSENGER_URL: &str = "https://www.messenger.com/";
 /// Automatic Facebook Messenger fallback URL (used when redirecting Facebook distraction routes).
 pub const FACEBOOK_MESSAGES_URL: &str = "https://www.facebook.com/messages/";
 
+/// Bundled local offline/sleep-wake fallback page served by Tauri's custom protocol.
+pub const OFFLINE_FALLBACK_URL: &str = "http://tauri.localhost/";
+
+/// Exact hostname for Tauri's bundled local asset origin on Windows.
+const LOCAL_FALLBACK_HOST: &str = "tauri.localhost";
+
 /// Maximum recursive link-shim unwrapping hops before failing closed.
 const MAX_SHIM_DEPTH: usize = 3;
 
@@ -103,8 +109,20 @@ pub enum NavAction {
 
 /// Evaluates a target URL against DuskBox's fail-closed scheme, exact-host,
 /// path containment, and `l.messenger.com` / `l.facebook.com` unwrapping policy.
+///
+/// Unconditionally fails closed (`NavAction::Block`) on `tauri.localhost` so untrusted web
+/// navigation or popups can never spoof the local offline screen. Only Rust's offline
+/// `NavigationCompleted` handler may authorize `http://tauri.localhost/` via
+/// [`decide_navigation_with_fallback`].
 #[must_use]
 pub fn decide_navigation(url: &Url) -> NavAction {
+    decide_navigation_with_fallback(url, false)
+}
+
+/// Evaluates a target URL, permitting the exact bundled offline fallback (`http://tauri.localhost/`)
+/// only when `allow_offline_fallback` was explicitly armed by DuskBox's offline handler.
+#[must_use]
+pub fn decide_navigation_with_fallback(url: &Url, allow_offline_fallback: bool) -> NavAction {
     let scheme = url.scheme();
     if scheme != "https" && scheme != "http" {
         return NavAction::Block;
@@ -118,6 +136,16 @@ pub fn decide_navigation(url: &Url) -> NavAction {
         return NavAction::Block;
     }
     let has_trailing_dot = raw_host.len() != canonical_host.len();
+
+    // Bundled local offline fallback (`http://tauri.localhost/` ONLY; `use_https_scheme` is false).
+    // Fail closed unless Rust explicitly armed `allow_offline_fallback`, and reject `https://`,
+    // trailing DNS dots, non-default ports, embedded userinfo, non-root paths, queries, or fragments.
+    if canonical_host == LOCAL_FALLBACK_HOST {
+        if allow_offline_fallback && !has_trailing_dot && is_local_fallback_url(url) {
+            return NavAction::Allow;
+        }
+        return NavAction::Block;
+    }
 
     // Route ALL URLs on Meta link-shim hosts through the hardened unwrapper,
     // regardless of path encoding or double slashes (`//l.php`, `/%6c.php`).
@@ -165,6 +193,23 @@ pub fn decide_navigation(url: &Url) -> NavAction {
 #[must_use]
 pub fn is_allowlisted_host(host: &str) -> bool {
     ALLOWLISTED_HOSTS.contains(&host)
+}
+
+/// Returns `true` if `url` points strictly to DuskBox's bundled local offline fallback origin
+/// (`http://tauri.localhost/` with no port override, userinfo, sub-path, query, or fragment).
+///
+/// `https://tauri.localhost/` is intentionally rejected because `use_https_scheme` is `false`:
+/// WebView2 only intercepts `http://tauri.localhost/`, while `https://tauri.localhost/` resolves
+/// to `127.0.0.1:443` over the network.
+#[must_use]
+pub fn is_local_fallback_url(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some(LOCAL_FALLBACK_HOST)
+        && url.port().is_none()
+        && has_no_userinfo(url)
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 fn is_link_shim_host(host: &str) -> bool {
@@ -226,6 +271,9 @@ fn unwrap_meta_link_shim(initial_url: &Url) -> NavAction {
 
                 if !matches!(unwrapped.scheme(), "http" | "https")
                     || unwrapped.host_str().is_none_or(str::is_empty)
+                    || unwrapped
+                        .host_str()
+                        .is_some_and(|h| h.trim_end_matches('.') == LOCAL_FALLBACK_HOST)
                     || !has_no_userinfo(&unwrapped)
                 {
                     return NavAction::Block;
@@ -699,5 +747,89 @@ mod tests {
             decide_navigation(&external_http),
             NavAction::OpenExternal(external_http)
         );
+    }
+
+    #[test]
+    fn allows_strict_local_offline_fallback_only_when_armed_and_blocks_spoofing() {
+        let exact_fallback = parse(OFFLINE_FALLBACK_URL);
+        assert!(is_local_fallback_url(&exact_fallback));
+
+        // Implicit root path and uppercase host normalize to the exact local fallback origin.
+        for equivalent in ["http://tauri.localhost", "http://TAURI.LOCALHOST/"] {
+            let url = parse(equivalent);
+            assert!(is_local_fallback_url(&url));
+            assert_eq!(decide_navigation(&url), NavAction::Block);
+            assert_eq!(
+                decide_navigation_with_fallback(&url, true),
+                NavAction::Allow
+            );
+        }
+
+        // Untrusted navigation and popups MUST fail closed even for exact `http://tauri.localhost/`.
+        assert_eq!(decide_navigation(&exact_fallback), NavAction::Block);
+        assert_eq!(
+            decide_navigation_with_fallback(&exact_fallback, false),
+            NavAction::Block
+        );
+
+        // Allowed ONLY when Rust's offline NavigationCompleted handler armed the one-shot flag.
+        assert_eq!(
+            decide_navigation_with_fallback(&exact_fallback, true),
+            NavAction::Allow
+        );
+
+        // Clicking Retry on the offline screen navigates back to primary Messenger.
+        let retry_target = parse(MESSENGER_URL);
+        assert_eq!(decide_navigation(&retry_target), NavAction::Allow);
+
+        // Fail closed on `https://tauri.localhost/` (network loopback 127.0.0.1:443),
+        // non-root paths, queries, fragments, ports, trailing dots, userinfo, and link shims
+        // even when `allow_offline_fallback` is armed.
+        for raw in [
+            "https://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "http://tauri.localhost/index.html",
+            "http://tauri.localhost/?spoof=1",
+            "http://tauri.localhost/#frag",
+            "http://tauri.localhost./",
+            "https://tauri.localhost./",
+            "http://tauri.localhost:8080/",
+            "https://tauri.localhost:4433/index.html",
+            "http://user@tauri.localhost/",
+            "http://tauri.localhost/other",
+            "https://tauri.localhost/assets/secret.js",
+            "https://l.facebook.com/l.php?u=http%3A%2F%2Ftauri.localhost%2F",
+            "https://l.messenger.com/l.php?u=https%3A%2F%2Ftauri.localhost%2F",
+        ] {
+            let url = parse(raw);
+            assert!(
+                !is_local_fallback_url(&url),
+                "unexpected fallback match for {raw}"
+            );
+            assert_eq!(
+                decide_navigation(&url),
+                NavAction::Block,
+                "expected Block for invalid local fallback URL {raw}"
+            );
+            assert_eq!(
+                decide_navigation_with_fallback(&url, true),
+                NavAction::Block,
+                "expected Block even when armed for invalid local fallback URL {raw}"
+            );
+        }
+
+        // Subdomain or lookalike hosts around `tauri.localhost` are never allowed in-app.
+        for raw in [
+            "https://evil.tauri.localhost/",
+            "https://tauri.localhost.evil.com/",
+        ] {
+            let url = parse(raw);
+            assert!(!is_local_fallback_url(&url));
+            assert_eq!(
+                decide_navigation(&url),
+                NavAction::OpenExternal(url),
+                "lookalike host {raw} must never be allowed in-app"
+            );
+        }
     }
 }

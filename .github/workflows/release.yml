@@ -1,0 +1,189 @@
+name: Release (Windows Draft)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-draft:
+    name: Build Windows NSIS Installer (Draft)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: src-tauri
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo audit
+        run: cargo audit
+
+      - name: Install tauri-cli (exact pinned 2.13.0, pure Rust)
+        run: cargo install tauri-cli --version "=2.13.0" --locked
+
+      - name: Build NSIS installer with remapped paths
+        run: |
+          if (Test-Path "target\release\bundle\nsis") {
+            Remove-Item -Path "target\release\bundle\nsis" -Recurse -Force
+          }
+          $remapFlags = @(
+            "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src"
+            "--remap-path-prefix=$($env:USERPROFILE)=/user"
+          )
+          if ($env:CARGO_HOME) {
+            $remapFlags += "--remap-path-prefix=$($env:CARGO_HOME)=/cargo"
+          } else {
+            $remapFlags += "--remap-path-prefix=$(Join-Path $env:USERPROFILE '.cargo')=/cargo"
+          }
+          if ($env:RUSTUP_HOME) {
+            $remapFlags += "--remap-path-prefix=$($env:RUSTUP_HOME)=/rustup"
+          } else {
+            $remapFlags += "--remap-path-prefix=$(Join-Path $env:USERPROFILE '.rustup')=/rustup"
+          }
+          $env:CARGO_ENCODED_RUSTFLAGS = ($remapFlags -join [char]0x1f)
+          cargo tauri build --bundles nsis
+
+      - name: Verify zero leaked runner or user paths in duskbox.exe
+        run: |
+          $exePath = "target\release\duskbox.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected release binary not found at $exePath"
+          }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exePath))
+          $asciiText = [System.Text.Encoding]::ASCII.GetString($bytes)
+          $utf16Even = [System.Text.Encoding]::Unicode.GetString($bytes)
+          $utf16Odd = if ($bytes.Length -gt 1) {
+            [System.Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
+          } else {
+            ""
+          }
+
+          $needles = @(
+            "runneradmin",
+            "D:\a\",
+            "C:\a\",
+            "C:\Users\",
+            $env:USERNAME,
+            $env:GITHUB_WORKSPACE
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+          $leaks = @()
+          foreach ($needle in $needles) {
+            if ($asciiText.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $utf16Even.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $utf16Odd.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              $leaks += $needle
+            }
+          }
+          if ($leaks.Count -gt 0) {
+            throw "Leaked runner/user path pattern(s) found in duskbox.exe: $($leaks -join ', ')"
+          }
+          Write-Host "Verified zero leaked runner/user paths in $exePath"
+
+      - name: Compute SHA-256 checksums and resolve release tag
+        id: release_meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $installers = @(Get-ChildItem -Path "target\release\bundle\nsis" -Filter "DuskBox_*_x64-setup.exe")
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 NSIS installer in target\release\bundle\nsis, found $($installers.Count)"
+          }
+          $installer = $installers[0]
+
+          $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $installer.DirectoryName "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $($installer.Name)`n", [System.Text.Encoding]::ASCII)
+
+          if ($env:REF_TYPE -eq "tag") {
+            $tag = $env:REF_NAME
+          } else {
+            $versionLine = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $versionLine) {
+              throw "Could not read version from src-tauri/Cargo.toml"
+            }
+            $tag = "v$($versionLine.Matches[0].Groups[1].Value)"
+          }
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Refusing invalid release tag format: $tag"
+          }
+
+          $installerRelPath = "src-tauri/target/release/bundle/nsis/$($installer.Name)"
+          "installer_path=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "installer_rel_path=$installerRelPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "installer_name=$($installer.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sums_path=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Prepared $($installer.Name) ($tag) SHA-256: $hash"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: ${{ steps.release_meta.outputs.installer_rel_path }}
+
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          INSTALLER_PATH: ${{ steps.release_meta.outputs.installer_path }}
+          SUMS_PATH: ${{ steps.release_meta.outputs.sums_path }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $installerPath = $env:INSTALLER_PATH
+          $sumsPath = $env:SUMS_PATH
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Refusing invalid release tag format: $tag"
+          }
+
+          $isDraft = gh release view $tag --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($isDraft -ne "true") {
+              throw "Refusing to overwrite already-published release $tag"
+            }
+            gh release upload $tag $installerPath $sumsPath --clobber
+          } else {
+            gh release create $tag $installerPath $sumsPath `
+              --draft `
+              --title "DuskBox $tag" `
+              --notes "Draft release created by CI. Paste reviewed release notes before publishing."
+          }

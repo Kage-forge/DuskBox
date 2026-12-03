@@ -1,39 +1,49 @@
 # DuskBox
 
-DuskBox is a lightweight, open-source Windows 11 desktop app for Facebook Messenger (`v0.1.0`).
+DuskBox is a lightweight, open-source Facebook Messenger desktop app for Windows 10 and Windows 11 (64-bit) (`v0.2.0`).
 
-It gives you a clean, fast chat window without browser tabs or heavy memory use. Every line of code is public so you can trust what runs on your PC.
+It gives you a clean, fast chat window without browser tabs or a bulky bundled browser. When you hide DuskBox to the system tray, it lowers background memory use automatically. Every line of code is public so you can verify what runs on your PC.
 
 ## Why Choose DuskBox?
 
 | Feature | DuskBox | Heavy Alternatives | Closed-Source Alternatives |
 | :--- | :--- | :--- | :--- |
-| **Installer Size** | **1.12 MB** | 78 MB to 185 MB | 4 MB to 5 MB |
-| **Memory and Disk Use** | **Very low** (uses built-in OS components) | Heavy (bundles a full browser) | Low |
+| **Installer Size** | **1.14 MB** | 78 MB to 185 MB | 4 MB to 5 MB |
+| **Active Chat Memory** | **~388 MB** (uses built-in Windows components) | Higher (bundles a full browser) | Similar |
+| **Tray-Idle Memory (after 60s)** | **~115 MB to 155 MB** (up to 70% lower than active chat) | Stays high in background | Varies |
 | **Source Code** | **100% public (GPL-3.0-only)** | Outdated or complex | Hidden (private code) |
 | **Communities and Chats** | **Full support** for direct messages, group chats, and Communities | Often limited or outdated | Varies |
 
+DuskBox avoids bundling a separate browser, keeping disk size tiny and active memory lower than bundled-browser apps. Most active memory comes from Messenger's web app running inside built-in Windows components.
+
 ## Key Benefits
 
-* **Fast startup:** DuskBox opens quickly and stays light on your PC.
+* **Tiny disk footprint:** DuskBox uses built-in Windows components instead of bundling a full browser.
+* **Automatic low-memory tray mode:** When DuskBox sits in the tray for 60 seconds, it cuts background memory by up to 70%. Your unread dot stays active. When you open DuskBox, your chats restore immediately.
+* **Adaptive tray icon with unread dot:** Transparent dark-mode and light-mode icons blend into your Windows taskbar. When new messages arrive, a coral dot appears on the icon.
+* **Remembers your window layout:** DuskBox saves your window size, monitor position, and maximized state between launches.
+* **Optional Start with Windows:** Turn on the tray toggle to launch DuskBox quietly in the system tray at Windows login.
+* **Clean offline screen:** When your internet drops, DuskBox shows a dark-mode offline screen with a **Retry** button.
 * **Distraction-free focus:** Stay in your chats without social feeds, reels, or extra clutter pulling you away.
-* **System tray with coral unread dot:** Closing the window hides DuskBox to the Windows system tray. When you have unread messages, a coral dot appears on the tray icon.
 * **One-click Safe Mode:** If a login screen or layout looks unusual, turn off visual adjustments from the tray menu.
-* **Safe link handling:** Links to outside websites open in your normal web browser instead of inside DuskBox.
-* **Direct Meta login:** You sign in directly on Meta's official login page. DuskBox never sees or stores your password.
-* **No tracking and no ads:** DuskBox collects no usage data, sends no tracking reports, and shows no ads.
+* **Safe link handling:** Links to outside websites open in your default web browser instead of inside DuskBox.
+* **Direct Meta login and zero tracking:** You sign in on Meta's official page. DuskBox never sees your password, collects no usage data, and shows no ads.
+* **Verifiable GitHub builds:** Automated Windows builds on GitHub let you verify every official release before you install.
 
-## How to Install (Windows 11)
+## How to Install (Windows 10 and Windows 11, 64-bit)
 
 1. Open the [Releases](https://github.com/Kage-forge/DuskBox/releases) page.
-2. Download **DuskBox_0.1.0_x64-setup.exe** under **v0.1.0**.
-3. Double-click the file to install DuskBox (no administrator permission is needed).
+2. Download **DuskBox_0.2.0_x64-setup.exe** under **v0.2.0**.
+3. Double-click the file to install DuskBox without administrator permission.
 4. Open **DuskBox** from your Start Menu and sign in.
+
+If your PC needs built-in Windows web components, the installer adds them automatically.
 
 ## Quick Controls
 
 * **Left-click the tray icon:** Show or hide the DuskBox window.
 * **Show / Hide DuskBox:** Bring the chat window to the front or hide it to the tray.
+* **Start with Windows:** Launch DuskBox quietly in the system tray at Windows login.
 * **Safe Mode (Disable UI Hiding):** Turn off visual focus adjustments with one click.
 * **Reload Messages:** Return directly to your Messenger inbox.
 * **Quit DuskBox:** Close DuskBox completely.

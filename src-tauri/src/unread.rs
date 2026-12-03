@@ -77,9 +77,15 @@ mod tests {
     #[test]
     fn handles_leading_whitespace_and_u32_overflow_safely() {
         assert_eq!(parse_unread_count("  (4) Messenger"), Some(4));
+        assert_eq!(parse_unread_count("(4294967295) Messenger"), Some(u32::MAX));
+        assert_eq!(parse_unread_count("(4294967296) Messenger"), None);
         assert_eq!(
             parse_unread_count("(99999999999999999999999) Messenger"),
             None
         );
+        assert_eq!(parse_unread_count("(20++) Messenger"), None);
+        assert_eq!(parse_unread_count("( 3 ) Messenger"), None);
+        assert_eq!(parse_unread_count("DuskBox — Offline"), None);
+        assert!(!has_unread("DuskBox — Offline"));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "duskbox"
-version = "0.1.0"
+version = "0.2.0"
 description = "A lightweight, auditable, distraction-free Windows desktop client for Facebook Messenger."
 authors = ["Kage-forge"]
 license = "GPL-3.0-only"
@@ -21,7 +21,13 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
 url = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
+windows-core = "0.62"
 
 [profile.release]
 opt-level = "z"
