@@ -1,6 +1,6 @@
 [package]
 name = "duskbox"
-version = "0.3.0"
+version = "0.3.1"
 description = "A lightweight, auditable, distraction-free Windows desktop client for Facebook Messenger."
 authors = ["Kage-forge"]
 license = "GPL-3.0-only"

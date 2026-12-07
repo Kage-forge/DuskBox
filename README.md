@@ -1,6 +1,6 @@
 # DuskBox
 
-DuskBox is a lightweight, open-source Facebook Messenger desktop app for Windows 10 and Windows 11 (64-bit) (`v0.3.0`).
+DuskBox is a lightweight, open-source Facebook Messenger desktop app for Windows 10 and Windows 11 (64-bit) (`v0.3.1`).
 
 It gives you a clean, fast chat window without browser tabs or a bulky bundled browser. When you hide DuskBox to the system tray, it lowers background memory use automatically. Every line of code is public so you can verify what runs on your PC.
 
@@ -8,7 +8,7 @@ It gives you a clean, fast chat window without browser tabs or a bulky bundled b
 
 | Feature | DuskBox | Heavy Alternatives | Closed-Source Alternatives |
 | :--- | :--- | :--- | :--- |
-| **Installer Size** | **1.77 MB** | 78 MB to 185 MB | 4 MB to 5 MB |
+| **Installer Size** | **1.78 MB** | 78 MB to 185 MB | 4 MB to 5 MB |
 | **Active Chat Memory** | **~388 MB** (uses built-in Windows components) | Higher (bundles a full browser) | Similar |
 | **Tray-Idle Memory (after 60s)** | **~115 MB to 155 MB** (up to 70% lower than active chat) | Stays high in background | Varies |
 | **Source Code** | **100% public (GPL-3.0-only)** | Outdated or complex | Hidden (private code) |
@@ -34,7 +34,7 @@ DuskBox avoids bundling a separate browser, keeping disk size tiny and active me
 ## How to Install (Windows 10 and Windows 11, 64-bit)
 
 1. Open the [Releases](https://github.com/Kage-forge/DuskBox/releases) page.
-2. Download **DuskBox_0.3.0_x64-setup.exe** under **v0.3.0**.
+2. Download **DuskBox_0.3.1_x64-setup.exe** under **v0.3.1**.
 3. Double-click the file to install DuskBox without administrator permission.
 4. Open **DuskBox** from your Start Menu and sign in.
 

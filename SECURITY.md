@@ -1,14 +1,15 @@
 # Security Policy and Technical Architecture
 
-This document describes the security architecture, plugin trust boundaries, signed in-app auto-updater, automated CI release pipeline, verification steps, and vulnerability disclosure process for **DuskBox `v0.3.0`**.
+This document describes the security architecture, plugin trust boundaries, signed in-app auto-updater, automated CI release pipeline, verification steps, and vulnerability disclosure process for **DuskBox `v0.3.1`**.
 
 ## Supported Versions and Platforms
 
 | Version | Supported | Target OS |
 | :--- | :--- | :--- |
-| `0.3.0` | Yes | Windows 10 and Windows 11 (64-bit) |
-| `0.2.0` | No (upgrade to `0.3.0`) | Legacy |
-| `0.1.0` | No (upgrade to `0.3.0`) | Legacy |
+| `0.3.1` | Yes | Windows 10 and Windows 11 (64-bit) |
+| `0.3.0` | No (upgrade to `0.3.1`) | Legacy |
+| `0.2.0` | No (upgrade to `0.3.1`) | Legacy |
+| `0.1.0` | No (upgrade to `0.3.1`) | Legacy |
 
 DuskBox targets **Windows 10 and Windows 11 (`x86_64`)**. Release builds are actively tested on Windows 11.
 
@@ -36,7 +37,7 @@ DuskBox is built with pure Rust (Edition 2024) and Tauri v2, with zero Node.js r
 * DuskBox pins the `main` Messenger window's WebView2 user data directory exclusively to `%LOCALAPPDATA%\io.github.kageforge.duskbox\webview2`.
 * The dedicated local `updater` modal window uses a separate WebView2 user data directory at `%LOCALAPPDATA%\io.github.kageforge.duskbox\webview2_updater`, isolating it from Messenger cookies and session storage.
 * Cookies, local storage, and session tokens stay isolated inside DuskBox's own application directory and never touch system browser profiles.
-* Window geometry (`SIZE`, `POSITION`, and `MAXIMIZED` only; excluding `VISIBLE`, `DECORATIONS`, and `FULLSCREEN`) is persisted locally via `tauri-plugin-window-state` in `%APPDATA%\io.github.kageforge.duskbox\.window-state.json` (with `updater` denylisted). When launched with `--minimized`, full state restoration is deferred until the user opens the window so hidden startup never overwrites a saved maximized state.
+* Window geometry (`SIZE`, `POSITION`, and `MAXIMIZED` only, excluding `VISIBLE`, `DECORATIONS`, and `FULLSCREEN`) is persisted locally via `tauri-plugin-window-state` in `%APPDATA%\io.github.kageforge.duskbox\.window-state.json` (with `updater` denylisted). When launched with `--minimized`, full state restoration is deferred until the user opens the window so hidden startup never overwrites a saved maximized state.
 
 ### 3. Fail-Closed Rust Navigation, Popup, Offline Fallback, and Link-Shim Gatekeeping
 
@@ -90,7 +91,7 @@ All `unsafe` Win32/COM calls are isolated inside `src-tauri/src/platform_win.rs`
 ### 8. Automated GitHub Actions CI and Supply-Chain Hardening
 
 * **Continuous Integration (`.github/workflows/ci.yml`):** Every push and pull request to `main` runs on `windows-latest` with read-only permissions (`contents: read`) and SHA-pinned GitHub Actions, enforcing `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo audit`.
-* **Automated Signed Draft Release Pipeline (`.github/workflows/release.yml`):** Tag pushes (`v*`) and manual workflow dispatches build `DuskBox_0.3.0_x64-setup.exe`, its Minisign signature (`DuskBox_0.3.0_x64-setup.exe.sig`), `latest.json`, and `SHA256SUMS.txt` on clean `windows-latest` runners using SHA-pinned actions, a pinned pure-Rust `tauri-cli` (`=2.13.0 --locked`), path remapping (`CARGO_ENCODED_RUSTFLAGS` with `--remap-path-prefix`), and an automated ASCII/UTF-16LE binary scan verifying zero leaked runner or user paths in `duskbox.exe`.
+* **Automated Signed Draft Release Pipeline (`.github/workflows/release.yml`):** Tag pushes (`v*`) and manual workflow dispatches build `DuskBox_0.3.1_x64-setup.exe`, its Minisign signature (`DuskBox_0.3.1_x64-setup.exe.sig`), `latest.json`, and `SHA256SUMS.txt` on clean `windows-latest` runners using SHA-pinned actions, a pinned pure-Rust `tauri-cli` (`=2.13.0 --locked`), path remapping (`CARGO_ENCODED_RUSTFLAGS` with `--remap-path-prefix`), and an automated ASCII/UTF-16LE binary scan verifying zero leaked runner or user paths in `duskbox.exe`.
 * **Scoped signing secret handling:** `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` are scoped exclusively via `env:` to the single build step, never echoed to logs, and fail closed if the signing key is missing.
 * **Cryptographic Provenance Attestation:** Before creating or updating a draft GitHub Release (refusing to overwrite already-published releases), the workflow generates `SHA256SUMS.txt` and signs a GitHub Artifact Attestation (`actions/attest-build-provenance`) binding the installer binary to its exact commit and workflow run.
 
@@ -98,7 +99,7 @@ All `unsafe` Win32/COM calls are isolated inside `src-tauri/src/platform_win.rs`
 
 ### Prerequisites
 
-* Windows 10 or Windows 11 (`x86_64`) with Windows WebView2 Runtime (pre-installed on Windows 11; installed automatically on Windows 10 via Microsoft's bootstrapper if absent). Release builds are actively tested on Windows 11.
+* Windows 10 or Windows 11 (`x86_64`) with Windows WebView2 Runtime (pre-installed on Windows 11, or installed automatically on Windows 10 via Microsoft's bootstrapper if absent). Release builds are actively tested on Windows 11.
 * Rust toolchain (`x86_64-pc-windows-msvc`, Edition 2024 support)
 * Tauri CLI v2 (CI pins `cargo install tauri-cli --version "=2.13.0" --locked`)
 * Optional dependency audit tool: `cargo-audit`
@@ -116,22 +117,22 @@ cargo audit
 cargo tauri build --bundles nsis
 ```
 
-Local unsigned builds from source can pass `--config '{"bundle":{"createUpdaterArtifacts":false}}'` if `TAURI_SIGNING_PRIVATE_KEY` is not set. The NSIS installer is written to `src-tauri/target/release/bundle/nsis/DuskBox_0.3.0_x64-setup.exe`.
+Local unsigned builds from source can pass `--config '{"bundle":{"createUpdaterArtifacts":false}}'` if `TAURI_SIGNING_PRIVATE_KEY` is not set. The NSIS installer is written to `src-tauri/target/release/bundle/nsis/DuskBox_0.3.1_x64-setup.exe`.
 
 ## Verifying Release Integrity and Build Provenance
 
 Before running a downloaded release installer, compute its SHA-256 hash in PowerShell:
 
 ```powershell
-Get-FileHash .\DuskBox_0.3.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\DuskBox_0.3.1_x64-setup.exe -Algorithm SHA256
 ```
 
-Confirm that the output matches `SHA256SUMS.txt` on the [GitHub Releases page](https://github.com/Kage-forge/DuskBox/releases) for `v0.3.0`.
+Confirm that the output matches `SHA256SUMS.txt` on the [GitHub Releases page](https://github.com/Kage-forge/DuskBox/releases) for `v0.3.1`.
 
 To cryptographically verify that the installer was built by DuskBox's official GitHub Actions workflow from this repository's public source, verify its GitHub build provenance attestation with GitHub CLI:
 
 ```powershell
-gh attestation verify .\DuskBox_0.3.0_x64-setup.exe --repo Kage-forge/DuskBox
+gh attestation verify .\DuskBox_0.3.1_x64-setup.exe --repo Kage-forge/DuskBox
 ```
 
 ## Reporting a Vulnerability
@@ -141,7 +142,7 @@ gh attestation verify .\DuskBox_0.3.0_x64-setup.exe --repo Kage-forge/DuskBox
 
 Include as much of the following detail as possible:
 
-* DuskBox version (for example, `0.3.0`) and Windows 10/11 build number
+* DuskBox version (for example, `0.3.1`) and Windows 10/11 build number
 * Clear reproduction steps or a minimal proof of concept
 * Expected security boundary versus observed behavior
 * Potential impact (such as navigation gate bypass, updater signature bypass, popup escape, or session exposure)
