@@ -23,6 +23,7 @@ const MENU_TOGGLE_VISIBILITY: &str = "toggle_visibility";
 const MENU_AUTOSTART: &str = "autostart";
 const MENU_SAFE_MODE: &str = "safe_mode";
 const MENU_RELOAD_MESSAGES: &str = "reload_messages";
+const MENU_CHECK_UPDATES: &str = "check_updates";
 const MENU_QUIT: &str = "quit";
 
 const TRAY_DARK_IDLE_PNG: &[u8] = include_bytes!("../icons/tray_dark_idle.png");
@@ -47,6 +48,7 @@ pub struct AppState {
     pub taskbar_is_light: AtomicBool,
     pub pending_state_restore: AtomicBool,
     pub allow_offline_fallback: AtomicBool,
+    pub is_updating: AtomicBool,
     memory_timer_gen: AtomicU64,
     memory_cancel: Mutex<Option<mpsc::Sender<()>>>,
 }
@@ -178,6 +180,13 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
+    let check_updates_item = MenuItem::with_id(
+        app,
+        MENU_CHECK_UPDATES,
+        "Check for Updates...",
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "Quit DuskBox", true, None::<&str>)?;
 
@@ -188,6 +197,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &autostart_item,
             &safe_mode_item,
             &reload_item,
+            &check_updates_item,
             &separator,
             &quit_item,
         ],
@@ -219,6 +229,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             MENU_RELOAD_MESSAGES => reload_messages(app),
+            MENU_CHECK_UPDATES => crate::updater::check_for_updates_manual(app),
             MENU_QUIT => {
                 cancel_low_memory_timer(app);
                 if app
@@ -278,6 +289,12 @@ pub fn save_window_state_safely(app: &AppHandle) {
     if let Err(err) = app.save_window_state(window_state_flags()) {
         eprintln!("DuskBox: failed to save window state: {err}");
     }
+}
+
+/// Cancels any pending low-memory timer and persists window geometry before updater exit.
+pub fn prepare_for_update_install(app: &AppHandle) {
+    cancel_low_memory_timer(app);
+    save_window_state_safely(app);
 }
 
 /// Cancels any pending 60-second low-memory timer without changing WebView2 memory target.

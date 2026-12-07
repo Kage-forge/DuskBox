@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DuskBox Updates</title>
+    <style>
+      @property --arc-start {
+        syntax: "<angle>";
+        inherits: false;
+        initial-value: 0deg;
+      }
+
+      @property --arc-end {
+        syntax: "<angle>";
+        inherits: false;
+        initial-value: 158deg;
+      }
+
+      @property --progress-dash-animation {
+        syntax: "*";
+        inherits: false;
+        initial-value: , progress-dash 2.4s ease-in-out infinite;
+      }
+
+      :root {
+        color-scheme: dark;
+        --bg: #0e111a;
+        --surface: #161a27;
+        --surface-subtle: #1e2334;
+        --text: #eef1f8;
+        --text-muted: #98a2be;
+        --accent: #ff5a3c;
+        --primary: #e47d43;
+        --primary-hover: #f08e56;
+        --primary-ink: #11141e;
+        --success: #45c486;
+        --danger: #f0655d;
+        --border: #283047;
+        --border-strong: #374161;
+        --focus-ring: #f6ad7b;
+        --radius: 10px;
+        --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background-color: var(--bg);
+        color: var(--text);
+        font-family: var(--font-sans);
+        line-height: 1.45;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+
+      .modal-shell {
+        display: grid;
+        grid-template-rows: auto 1fr auto;
+        gap: 0.75rem;
+        height: 100%;
+        padding: 1rem 1.2rem;
+        background-color: var(--surface);
+      }
+
+      .modal-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding-bottom: 0.65rem;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 0.65rem;
+        min-width: 0;
+      }
+
+      .mark {
+        width: 1.95rem;
+        height: 1.95rem;
+        flex: none;
+        border-radius: 0.5rem;
+        background-color: var(--surface-subtle);
+        border: 1px solid var(--border);
+        display: grid;
+        place-items: center;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 0.98rem;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
+      }
+
+      .version-badge {
+        flex: none;
+        padding: 0.18rem 0.52rem;
+        border-radius: 999px;
+        background-color: var(--surface-subtle);
+        border: 1px solid var(--border);
+        color: var(--text-muted);
+        font-size: 0.76rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .version-badge[data-highlight="true"] {
+        color: var(--text);
+        border-color: var(--primary);
+      }
+
+      .modal-body {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        min-height: 0;
+        overflow: hidden;
+      }
+
+      .state-panel {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        max-height: 100%;
+      }
+
+      .state-panel[hidden] {
+        display: none;
+      }
+
+      .inline-status {
+        display: flex;
+        align-items: center;
+        gap: 0.85rem;
+      }
+
+      .status-copy {
+        min-width: 0;
+      }
+
+      .status-title {
+        margin: 0;
+        font-size: 0.94rem;
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .status-detail {
+        margin: 0.2rem 0 0;
+        font-size: 0.82rem;
+        color: var(--text-muted);
+      }
+
+      .status-icon {
+        width: 2rem;
+        height: 2rem;
+        flex: none;
+        border-radius: 50%;
+        display: grid;
+        place-items: center;
+        background-color: var(--surface-subtle);
+        border: 1px solid var(--border);
+      }
+
+      .status-icon.is-success {
+        color: var(--success);
+        border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+      }
+
+      .status-icon.is-error {
+        color: var(--danger);
+        border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+      }
+
+      /* Modern Web Guidance: native <progress> spinner with border-area & mask fallback */
+      progress.loading-spinner {
+        --_from: calc(90deg + var(--arc-start, 0deg));
+        --_to: calc(90deg + var(--arc-end, 158deg));
+        --size: 2rem;
+        --thickness: 3px;
+        --spinner-color: var(--primary);
+        --track-color: var(--border);
+        --spinner-duration: 1.2s;
+        --_used-spinner-duration: var(--spinner-duration);
+
+        flex: none;
+        display: block;
+        width: var(--size);
+        height: var(--size);
+        border-radius: 50%;
+        appearance: none;
+        background: conic-gradient(
+            from var(--_from),
+            var(--spinner-color) calc(var(--_to) - var(--_from)),
+            transparent 0
+          )
+          var(--track-color);
+        animation:
+          progress-spin var(--_used-spinner-duration) linear infinite
+          var(--progress-dash-animation, );
+      }
+
+      @supports (background-clip: border-area) {
+        progress.loading-spinner {
+          background-clip: border-area;
+          border: var(--thickness) solid transparent;
+          background-origin: border-box;
+        }
+      }
+
+      @supports not (background-clip: border-area) {
+        progress.loading-spinner {
+          --clip-boundary: calc(100% - var(--thickness));
+          mask-image: radial-gradient(
+            farthest-side,
+            transparent var(--clip-boundary),
+            black var(--clip-boundary)
+          );
+          border: 0;
+        }
+      }
+
+      progress.loading-spinner:indeterminate::-webkit-progress-bar {
+        display: none;
+        background: none;
+      }
+
+      progress.loading-spinner:indeterminate::-webkit-progress-value {
+        display: none;
+        background: none;
+      }
+
+      progress.loading-spinner:indeterminate::-moz-progress-bar {
+        display: none;
+        background: none;
+      }
+
+      @media (forced-colors: active) {
+        progress.loading-spinner {
+          forced-color-adjust: none;
+          --spinner-color: CanvasText;
+          --track-color: Canvas;
+        }
+      }
+
+      @keyframes progress-spin {
+        to {
+          rotate: 1turn;
+        }
+      }
+
+      @keyframes progress-dash {
+        from {
+          --arc-start: 0deg;
+          --arc-end: 18deg;
+        }
+        50% {
+          --arc-start: 100deg;
+          --arc-end: 340deg;
+        }
+        to {
+          --arc-start: 360deg;
+          --arc-end: 378deg;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        progress.loading-spinner {
+          --_used-spinner-duration: 6s;
+          --progress-dash-animation: ;
+          --arc-end: 158deg;
+        }
+      }
+
+      /* Available update state */
+      .available-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 0.45rem;
+        min-height: 0;
+        max-height: 100%;
+      }
+
+      .available-stack .status-title {
+        flex: none;
+      }
+
+      .notes-box {
+        margin: 0;
+        padding: 0.5rem 0.7rem;
+        flex: 0 1 auto;
+        min-height: 0;
+        max-height: 4.5rem;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        border-radius: 0.5rem;
+        background-color: var(--surface-subtle);
+        border: 1px solid var(--border);
+        color: var(--text-muted);
+        font-size: 0.79rem;
+        line-height: 1.4;
+        white-space: pre-wrap;
+        word-break: break-word;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      /* Downloading state */
+      .download-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 0.48rem;
+      }
+
+      .progress-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.75rem;
+      }
+
+      .progress-percent {
+        font-size: 0.85rem;
+        font-weight: 650;
+        color: var(--text);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .progress-meta {
+        font-size: 0.79rem;
+        color: var(--text-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Modern Web Guidance: custom styled native <progress> bar */
+      progress.download-bar {
+        --progress-bar-radius: 999px;
+        --progress-bar-indeterminate-size: 32%;
+        --progress-bar-indeterminate-animation-duration: 1.4s;
+
+        display: block;
+        width: 100%;
+        height: 0.52rem;
+        appearance: none;
+        border: 0 solid;
+        border-radius: var(--progress-bar-radius);
+        overflow: clip;
+        background: var(--surface-subtle);
+        box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.35);
+        container-type: inline-size;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        progress.download-bar {
+          --progress-bar-indeterminate-animation-duration: 8s;
+        }
+      }
+
+      progress.download-bar:indeterminate {
+        --progress-bar-animation: progress-bar-indeterminate
+          var(--progress-bar-indeterminate-animation-duration) infinite linear;
+      }
+
+      progress.download-bar::-webkit-progress-bar {
+        background: transparent;
+      }
+
+      progress.download-bar::-webkit-progress-value {
+        background: var(--primary);
+        border-radius: var(--progress-bar-radius);
+        transition: inline-size 0.14s linear;
+        animation: var(--progress-bar-animation, revert-rule);
+      }
+
+      progress.download-bar::-moz-progress-bar {
+        background: var(--primary);
+        border-radius: var(--progress-bar-radius);
+        transition: inline-size 0.14s linear;
+        animation: var(--progress-bar-animation, revert-rule);
+      }
+
+      @keyframes progress-bar-indeterminate {
+        from,
+        to {
+          inline-size: var(--progress-bar-indeterminate-size);
+          margin-right: auto;
+        }
+        from {
+          translate: -100%;
+        }
+        to {
+          translate: 100cqi;
+        }
+      }
+
+      /* Footer actions */
+      .modal-footer {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 0.55rem;
+        padding-top: 0.6rem;
+        border-top: 1px solid var(--border);
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 5.5rem;
+        padding: 0.45rem 0.95rem;
+        border-radius: 0.5rem;
+        font-family: inherit;
+        font-size: 0.84rem;
+        font-weight: 600;
+        cursor: pointer;
+        border: 1px solid transparent;
+        transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+      }
+
+      .btn[hidden] {
+        display: none;
+      }
+
+      .btn:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+      }
+
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .btn-secondary {
+        background-color: var(--surface-subtle);
+        color: var(--text);
+        border-color: var(--border);
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background-color: #252b40;
+        border-color: var(--border-strong);
+      }
+
+      .btn-primary {
+        background-color: var(--primary);
+        color: var(--primary-ink);
+        font-weight: 650;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background-color: var(--primary-hover);
+      }
+    </style>
+    <script src="./updater.js" defer></script>
+  </head>
+  <body>
+    <div class="modal-shell">
+      <header class="modal-header">
+        <div class="brand">
+          <span class="mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 32 32" fill="none">
+              <rect x="3" y="6" width="25" height="18" rx="5" fill="#eef1f8" />
+              <path d="M7 22.5L5.8 29L13.8 23.5" fill="#eef1f8" />
+              <rect x="8" y="11" width="11.5" height="2.6" rx="1.3" fill="#1e2334" />
+              <rect x="8" y="16.4" width="8" height="2.6" rx="1.3" fill="#1e2334" />
+              <circle cx="25.5" cy="6.5" r="5" fill="#ff5a3c" stroke="#1e2334" stroke-width="2" />
+            </svg>
+          </span>
+          <h1>DuskBox Updates</h1>
+        </div>
+        <span id="version-badge" class="version-badge" data-highlight="false">v0.3.0</span>
+      </header>
+
+      <main class="modal-body" aria-live="polite">
+        <!-- 1. Checking -->
+        <section id="panel-checking" class="state-panel">
+          <div class="inline-status">
+            <progress aria-label="Checking for updates" class="loading-spinner"></progress>
+            <div class="status-copy">
+              <p class="status-title" role="status">Checking for updates...</p>
+              <p class="status-detail">Contacting GitHub Releases for the latest signed build.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2a. Up to date -->
+        <section id="panel-up-to-date" class="state-panel" hidden>
+          <div class="inline-status">
+            <span class="status-icon is-success" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M3.25 8.4L6.45 11.6L12.75 4.75"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+            <div class="status-copy">
+              <p class="status-title" role="status">You are on the latest version</p>
+              <p id="up-to-date-detail" class="status-detail">DuskBox is up to date.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2b. Friendly error -->
+        <section id="panel-error" class="state-panel" hidden>
+          <div class="inline-status">
+            <span class="status-icon is-error" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M8 4.75V8.75M8 11.35H8.01"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </span>
+            <div class="status-copy">
+              <p class="status-title">Update check paused</p>
+              <p id="error-message" class="status-detail" role="status">
+                Couldn't reach the update server.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. Update available -->
+        <section id="panel-available" class="state-panel" hidden>
+          <div class="available-stack">
+            <p id="available-heading" class="status-title" role="status">Update available</p>
+            <p id="release-notes" class="notes-box"></p>
+          </div>
+        </section>
+
+        <!-- 4. Downloading -->
+        <section id="panel-downloading" class="state-panel" hidden>
+          <div class="download-stack">
+            <div class="progress-row">
+              <span id="download-heading" class="status-title" role="status">
+                Downloading update...
+              </span>
+              <span id="download-percent" class="progress-percent"></span>
+            </div>
+            <progress
+              id="download-progress"
+              class="download-bar"
+              max="100"
+              aria-labelledby="download-heading"
+            ></progress>
+            <div class="progress-row">
+              <span id="download-bytes" class="progress-meta">0.00 MB downloaded</span>
+              <span id="download-speed" class="progress-meta">Starting...</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. Installing -->
+        <section id="panel-installing" class="state-panel" hidden>
+          <div class="inline-status">
+            <progress aria-label="Installing update" class="loading-spinner"></progress>
+            <div class="status-copy">
+              <p class="status-title" role="status">
+                Verifying signature &amp; launching installer...
+              </p>
+              <p class="status-detail">DuskBox will close and restart once the update completes.</p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="modal-footer">
+        <button id="btn-secondary" type="button" class="btn btn-secondary">Close</button>
+        <button id="btn-primary" type="button" class="btn btn-primary" hidden>
+          Download &amp; Install
+        </button>
+      </footer>
+    </div>
+  </body>
+</html>

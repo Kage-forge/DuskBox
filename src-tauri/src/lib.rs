@@ -2,6 +2,7 @@ pub mod nav_gate;
 pub mod platform_win;
 pub mod tray;
 pub mod unread;
+pub mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -96,6 +97,13 @@ fn consume_offline_fallback_gate(url: &Url, gate: &AtomicBool) -> bool {
     nav_gate::is_local_fallback_url(url) && gate.swap(false, Ordering::AcqRel)
 }
 
+/// Returns `true` when closing the main window should hide DuskBox to the system tray.
+/// Returns `false` during an active update handoff so the NSIS installer is never blocked.
+#[must_use]
+const fn should_intercept_main_close(is_updating: bool) -> bool {
+    !is_updating
+}
+
 fn handle_navigation_decision(app: &AppHandle, action: NavAction) -> bool {
     match action {
         NavAction::Allow => true,
@@ -156,12 +164,23 @@ pub fn run() {
             tauri_plugin_window_state::Builder::new()
                 .with_state_flags(tray::window_state_flags())
                 .skip_initial_state(MAIN_WINDOW_LABEL)
+                .with_denylist(&[updater::UPDATER_WINDOW_LABEL])
                 .build(),
         )
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            updater::updater_get_state,
+            updater::updater_check_now,
+            updater::updater_download_and_install,
+            updater::updater_close,
+        ])
         .setup(|app| {
             let start_minimized = has_minimized_arg(std::env::args());
 
             app.manage(AppState::default());
+            app.manage(updater::UpdaterManager::new(
+                &app.package_info().version.to_string(),
+            ));
 
             let app_handle = app.handle().clone();
             tray::setup_tray(&app_handle)?;
@@ -232,6 +251,8 @@ pub fn run() {
                 }
             }
 
+            updater::schedule_startup_check(&app_handle);
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -240,8 +261,13 @@ pub fn run() {
             }
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    tray::hide_to_tray(window.app_handle());
+                    let is_updating = window
+                        .try_state::<AppState>()
+                        .is_some_and(|state| state.is_updating.load(Ordering::Acquire));
+                    if should_intercept_main_close(is_updating) {
+                        api.prevent_close();
+                        tray::hide_to_tray(window.app_handle());
+                    }
                 }
                 WindowEvent::ThemeChanged(_) => {
                     tray::refresh_tray_theme(window.app_handle());
@@ -456,5 +482,66 @@ mod tests {
                 "init.js must never allowlist {forbidden_host} so clicks route through Rust nav_gate"
             );
         }
+    }
+
+    #[test]
+    fn close_interception_yields_during_active_update_install() {
+        assert!(should_intercept_main_close(false));
+        assert!(!should_intercept_main_close(true));
+        assert!(!AppState::default().is_updating.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn capabilities_strictly_isolate_main_and_updater_windows() {
+        let default_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .unwrap_or_else(|err| panic!("default capability must parse: {err}"));
+        assert_eq!(default_cap["windows"], serde_json::json!(["main"]));
+        assert_eq!(default_cap["permissions"], serde_json::json!([]));
+        assert!(default_cap.get("remote").is_none());
+
+        let updater_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/updater.json"))
+                .unwrap_or_else(|err| panic!("updater capability must parse: {err}"));
+        assert_eq!(updater_cap["windows"], serde_json::json!(["updater"]));
+        assert!(updater_cap.get("remote").is_none());
+        let perms = updater_cap["permissions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("updater permissions must be an array"));
+        assert!(
+            !perms.iter().any(|p| p.as_str() == Some("updater:default")),
+            "updater JS plugin permission must stay disabled; Rust drives updater exclusively"
+        );
+    }
+
+    #[test]
+    fn updater_modal_assets_enforce_security_and_accessibility_invariants() {
+        let html = include_str!("../../ui/updater.html");
+        let js = include_str!("../../ui/updater.js");
+
+        assert!(
+            html.contains(r#"<script src="./updater.js" defer></script>"#),
+            "updater.html must load local ./updater.js externally under script-src 'self'"
+        );
+        assert!(
+            html.contains("<progress"),
+            "updater.html must use native semantic <progress> elements"
+        );
+        assert!(
+            !js.contains("innerHTML"),
+            "updater.js must use textContent exclusively to avoid XSS in release notes"
+        );
+        assert!(
+            !js.contains("window.__TAURI__.") && !js.contains("window.__TAURI__["),
+            "updater.js must work with withGlobalTauri: false"
+        );
+        assert!(
+            js.contains(r#"event.key === "Escape""#) && js.contains(r#"event.key === "Enter""#),
+            "updater.js must support both Escape and Enter keyboard accessibility"
+        );
+        assert!(
+            html.contains("overflow-y: auto") && html.contains("max-height: 100%"),
+            "updater.html must constrain and scroll long release notes inside the 400x240 modal"
+        );
     }
 }

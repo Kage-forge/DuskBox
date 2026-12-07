@@ -54,11 +54,26 @@ jobs:
       - name: Run cargo audit
         run: cargo audit
 
+      - name: Cache cargo-tauri CLI (2.13.0)
+        id: cache_tauri_cli
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri.exe
+          key: cargo-tauri-${{ runner.os }}-${{ runner.arch }}-2.13.0
+
       - name: Install tauri-cli (exact pinned 2.13.0, pure Rust)
+        if: steps.cache_tauri_cli.outputs.cache-hit != 'true'
         run: cargo install tauri-cli --version "=2.13.0" --locked
 
-      - name: Build NSIS installer with remapped paths
+      - name: Build signed NSIS installer with remapped paths
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY secret is missing or empty; refusing to build unsigned updater artifacts."
+          }
+          cargo tauri --version
           if (Test-Path "target\release\bundle\nsis") {
             Remove-Item -Path "target\release\bundle\nsis" -Recurse -Force
           }
@@ -116,7 +131,7 @@ jobs:
           }
           Write-Host "Verified zero leaked runner/user paths in $exePath"
 
-      - name: Compute SHA-256 checksums and resolve release tag
+      - name: Compute SHA-256 checksums, latest.json, and resolve release tag
         id: release_meta
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -127,6 +142,15 @@ jobs:
             throw "Expected exactly 1 NSIS installer in target\release\bundle\nsis, found $($installers.Count)"
           }
           $installer = $installers[0]
+
+          $sigPath = "$($installer.FullName).sig"
+          if (-not (Test-Path $sigPath)) {
+            throw "Expected updater signature file not found at $sigPath"
+          }
+          $signature = ([System.IO.File]::ReadAllText($sigPath)).Trim()
+          if ([string]::IsNullOrWhiteSpace($signature)) {
+            throw "Updater signature file $sigPath is empty"
+          }
 
           $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           $sumsPath = Join-Path $installer.DirectoryName "SHA256SUMS.txt"
@@ -146,14 +170,35 @@ jobs:
             throw "Refusing invalid release tag format: $tag"
           }
 
+          $version = $tag.TrimStart('v')
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $downloadUrl = "https://github.com/Kage-forge/DuskBox/releases/download/$tag/$($installer.Name)"
+
+          $latestManifest = [ordered]@{
+            version  = $version
+            notes    = "DuskBox $tag is now available. See GitHub Releases for full release notes."
+            pub_date = $pubDate
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $signature
+                url       = $downloadUrl
+              }
+            }
+          }
+          $latestJsonPath = Join-Path $installer.DirectoryName "latest.json"
+          $latestJson = ($latestManifest | ConvertTo-Json -Depth 5) + "`n"
+          [System.IO.File]::WriteAllText($latestJsonPath, $latestJson, [System.Text.UTF8Encoding]::new($false))
+
           $installerRelPath = "src-tauri/target/release/bundle/nsis/$($installer.Name)"
           "installer_path=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "installer_rel_path=$installerRelPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "installer_name=$($installer.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sig_path=$sigPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "latest_json_path=$latestJsonPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "sums_path=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Prepared $($installer.Name) ($tag) SHA-256: $hash"
+          Write-Host "Prepared $($installer.Name), .sig, latest.json ($version @ $pubDate), SHA-256: $hash"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
@@ -165,10 +210,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
           INSTALLER_PATH: ${{ steps.release_meta.outputs.installer_path }}
+          SIG_PATH: ${{ steps.release_meta.outputs.sig_path }}
+          LATEST_JSON_PATH: ${{ steps.release_meta.outputs.latest_json_path }}
           SUMS_PATH: ${{ steps.release_meta.outputs.sums_path }}
         run: |
           $tag = $env:RELEASE_TAG
           $installerPath = $env:INSTALLER_PATH
+          $sigPath = $env:SIG_PATH
+          $latestJsonPath = $env:LATEST_JSON_PATH
           $sumsPath = $env:SUMS_PATH
 
           if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
@@ -180,9 +229,9 @@ jobs:
             if ($isDraft -ne "true") {
               throw "Refusing to overwrite already-published release $tag"
             }
-            gh release upload $tag $installerPath $sumsPath --clobber
+            gh release upload $tag $installerPath $sigPath $latestJsonPath $sumsPath --clobber
           } else {
-            gh release create $tag $installerPath $sumsPath `
+            gh release create $tag $installerPath $sigPath $latestJsonPath $sumsPath `
               --draft `
               --title "DuskBox $tag" `
               --notes "Draft release created by CI. Paste reviewed release notes before publishing."
