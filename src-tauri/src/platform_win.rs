@@ -4,7 +4,20 @@ use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::nav_gate;
+use crate::profile::ProfileId;
 use crate::tray::AppState;
+
+/// Converts an `(r, g, b)` color to a Win32 `COLORREF` (`0x00BBGGRR`).
+#[must_use]
+pub const fn rgb_to_colorref(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Warm amber/gold DWM border color (`#D97706`) applied to the Secondary Account window.
+pub const SECONDARY_DWM_BORDER_COLOR: u32 = rgb_to_colorref(0xD9, 0x77, 0x06);
+
+/// Dark warm amber/gold DWM caption tint (`#2B1D0B`) applied to the Secondary Account window.
+pub const SECONDARY_DWM_CAPTION_COLOR: u32 = rgb_to_colorref(0x2B, 0x1D, 0x0B);
 
 /// Registry value name under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 pub const AUTOSTART_VALUE_NAME: &str = "DuskBox";
@@ -178,21 +191,52 @@ where
     }
 }
 
-/// Hooks WebView2 top-frame `NavigationCompleted` to display `ui/index.html` only on
-/// genuine network/offline failures.
-pub fn install_offline_navigation_handler(window: &WebviewWindow) {
+/// Applies a dark warm amber/gold Windows border and caption tint (`DWMWA_BORDER_COLOR` and
+/// `DWMWA_CAPTION_COLOR`) to the Secondary Account window via `DwmSetWindowAttribute`.
+///
+/// Fails gracefully on older Windows 10 builds (prior to Windows 11 22000) where these DWM
+/// attributes return `E_INVALIDARG`.
+pub fn apply_secondary_window_tint(window: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
-        let app_handle = window.app_handle().clone();
-        if let Err(err) = window.with_webview(move |platform_webview| {
-            attach_navigation_completed_handler(&platform_webview.controller(), app_handle);
-        }) {
-            eprintln!("DuskBox: failed to attach offline navigation handler: {err}");
+        match window.hwnd() {
+            Ok(hwnd) => {
+                apply_dwm_window_colors(
+                    hwnd.0,
+                    SECONDARY_DWM_BORDER_COLOR,
+                    SECONDARY_DWM_CAPTION_COLOR,
+                );
+            }
+            Err(err) => {
+                eprintln!("DuskBox: HWND unavailable for Secondary DWM tint: {err}");
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = window;
+    }
+}
+
+/// Hooks WebView2 top-frame `NavigationCompleted` to display `ui/index.html` only on
+/// genuine network/offline failures, arming strictly `profile`'s one-shot fallback gate.
+pub fn install_offline_navigation_handler(window: &WebviewWindow, profile: ProfileId) {
+    #[cfg(target_os = "windows")]
+    {
+        let app_handle = window.app_handle().clone();
+        if let Err(err) = window.with_webview(move |platform_webview| {
+            attach_navigation_completed_handler(
+                &platform_webview.controller(),
+                app_handle,
+                profile,
+            );
+        }) {
+            eprintln!("DuskBox: failed to attach offline navigation handler ({profile:?}): {err}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, profile);
     }
 }
 
@@ -480,9 +524,45 @@ fn apply_webview2_memory_target(
 }
 
 #[cfg(target_os = "windows")]
+fn apply_dwm_window_colors(raw_hwnd: *mut std::ffi::c_void, border_color: u32, caption_color: u32) {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DwmSetWindowAttribute,
+    };
+
+    if raw_hwnd.is_null() {
+        return;
+    }
+
+    let hwnd = HWND(raw_hwnd);
+    let size = std::mem::size_of::<u32>() as u32;
+
+    // SAFETY: `hwnd` is a non-null native window handle obtained from Tauri's `WebviewWindow::hwnd()`,
+    // `border_color` and `caption_color` are valid stack-allocated Win32 `COLORREF` (`u32`) values,
+    // and `size` equals `sizeof(u32)`. Older Windows 10 builds that do not support these attributes
+    // return an `Err` HRESULT, which is intentionally ignored so tinting fails gracefully.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_color).cast::<c_void>(),
+            size,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption_color).cast::<c_void>(),
+            size,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn attach_navigation_completed_handler(
     controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
     app_handle: AppHandle,
+    profile: ProfileId,
 ) {
     use url::Url;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -534,10 +614,14 @@ fn attach_navigation_completed_handler(
                 }
             }
 
-            // Arm the one-shot offline fallback gate immediately before navigating so untrusted
-            // remote links/popups can never spoof `http://tauri.localhost/`.
+            // Arm ONLY this profile's one-shot offline fallback gate immediately before navigating
+            // so untrusted remote links/popups can never spoof `http://tauri.localhost/` and
+            // offline recovery on one account never unlocks the other account's gate.
             if let Some(state) = app_handle.try_state::<AppState>() {
-                state.allow_offline_fallback.store(true, Ordering::Release);
+                state
+                    .profile(profile)
+                    .allow_offline_fallback
+                    .store(true, Ordering::Release);
             }
 
             let fallback_uri = HSTRING::from(nav_gate::OFFLINE_FALLBACK_URL);
@@ -545,9 +629,14 @@ fn attach_navigation_completed_handler(
             // UTF-16 `HSTRING` pointing to the bundled local fallback origin.
             if let Err(err) = unsafe { webview.Navigate(&fallback_uri) } {
                 if let Some(state) = app_handle.try_state::<AppState>() {
-                    state.allow_offline_fallback.store(false, Ordering::Release);
+                    state
+                        .profile(profile)
+                        .allow_offline_fallback
+                        .store(false, Ordering::Release);
                 }
-                eprintln!("DuskBox: failed to navigate to offline fallback page: {err}");
+                eprintln!(
+                    "DuskBox: failed to navigate to offline fallback page ({profile:?}): {err}"
+                );
             }
 
             Ok(())
@@ -557,7 +646,7 @@ fn attach_navigation_completed_handler(
     let mut token: i64 = 0;
     // SAFETY: `core` is valid on the UI thread, `handler` is a valid COM event handler, and
     // `token` is a valid writable `i64` out-parameter. The handler lives for the lifetime of the
-    // main window.
+    // profile's WebView2 window.
     if let Err(err) = unsafe { core.add_NavigationCompleted(&handler, &raw mut token) } {
         eprintln!("DuskBox: failed to register NavigationCompleted handler: {err}");
     }
@@ -669,6 +758,14 @@ mod tests {
         assert_eq!(parse_system_uses_light_theme(Some(1)), TaskbarTheme::Light);
         assert_eq!(parse_system_uses_light_theme(None), TaskbarTheme::Dark);
         assert_eq!(parse_system_uses_light_theme(Some(2)), TaskbarTheme::Dark);
+    }
+
+    #[test]
+    fn dwm_colorref_encoding_uses_win32_bgr_byte_order() {
+        // Win32 COLORREF layout is 0x00BBGGRR (not 0x00RRGGBB).
+        assert_eq!(rgb_to_colorref(0x12, 0x34, 0x56), 0x0056_3412);
+        assert_eq!(SECONDARY_DWM_BORDER_COLOR, 0x0006_77D9); // #D97706
+        assert_eq!(SECONDARY_DWM_CAPTION_COLOR, 0x000B_1D2B); // #2B1D0B
     }
 
     #[test]

@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Local fallback capability only. Zero remote URLs and zero remote IPC permissions.",
-  "windows": ["main"],
+  "windows": ["main", "secondary"],
   "permissions": []
 }

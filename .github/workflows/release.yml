@@ -156,14 +156,22 @@ jobs:
           $sumsPath = Join-Path $installer.DirectoryName "SHA256SUMS.txt"
           [System.IO.File]::WriteAllText($sumsPath, "$hash  $($installer.Name)`n", [System.Text.Encoding]::ASCII)
 
+          $versionLine = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $versionLine) {
+            throw "Could not read version from src-tauri/Cargo.toml"
+          }
+          $cargoVersion = $versionLine.Matches[0].Groups[1].Value
+
+          $tauriConfig = Get-Content -Path "tauri.conf.json" -Raw | ConvertFrom-Json
+          $tauriVersion = [string]$tauriConfig.version
+          if ([string]::IsNullOrWhiteSpace($tauriVersion) -or $cargoVersion -ne $tauriVersion) {
+            throw "Version mismatch between Cargo.toml ($cargoVersion) and tauri.conf.json ($tauriVersion)"
+          }
+
           if ($env:REF_TYPE -eq "tag") {
             $tag = $env:REF_NAME
           } else {
-            $versionLine = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-            if (-not $versionLine) {
-              throw "Could not read version from src-tauri/Cargo.toml"
-            }
-            $tag = "v$($versionLine.Matches[0].Groups[1].Value)"
+            $tag = "v$cargoVersion"
           }
 
           if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
@@ -171,6 +179,13 @@ jobs:
           }
 
           $version = $tag.TrimStart('v')
+          if ($version -ne $cargoVersion) {
+            throw "Release tag ($tag) does not match Cargo.toml/tauri.conf.json version ($cargoVersion)"
+          }
+          $expectedInstallerName = "DuskBox_${version}_x64-setup.exe"
+          if ($installer.Name -ne $expectedInstallerName) {
+            throw "Built installer name ($($installer.Name)) does not match expected ($expectedInstallerName)"
+          }
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $downloadUrl = "https://github.com/Kage-forge/DuskBox/releases/download/$tag/$($installer.Name)"
 

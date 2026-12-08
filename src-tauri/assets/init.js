@@ -1,12 +1,4 @@
 (() => { if (window.top !== window.self) return;
-  const MESSENGER_ORIGIN = "https://www.messenger.com";
-  const FACEBOOK_ORIGINS = new Set([
-    "https://www.facebook.com",
-    "https://web.facebook.com",
-  ]);
-  const ALLOWED_ORIGINS = new Set([MESSENGER_ORIGIN, ...FACEBOOK_ORIGINS]);
-  if (!ALLOWED_ORIGINS.has(window.location.origin)) return;
-
   const ALLOWLISTED_HOSTS = new Set([
     "www.messenger.com",
     "messenger.com",
@@ -18,6 +10,35 @@
     "auth.meta.com",
     "www.meta.com",
   ]);
+  const isAllowlistedHttpsOrigin =
+    window.location.protocol === "https:" &&
+    window.location.port === "" &&
+    ALLOWLISTED_HOSTS.has(window.location.hostname.toLowerCase());
+  if (!isAllowlistedHttpsOrigin) return;
+
+  const PROFILE_ACCENT_CSS = __DUSKBOX_PROFILE_ACCENT_CSS__;
+  const PROFILE_ACCENT_STYLE_ID = "duskbox-profile-accent-css";
+  if (PROFILE_ACCENT_CSS) {
+    const syncProfileAccent = () => {
+      if (document.getElementById(PROFILE_ACCENT_STYLE_ID)) return;
+      const target = document.head || document.documentElement;
+      if (!target) return;
+      const style = document.createElement("style");
+      style.id = PROFILE_ACCENT_STYLE_ID;
+      style.textContent = PROFILE_ACCENT_CSS;
+      target.appendChild(style);
+    };
+    syncProfileAccent();
+    document.addEventListener("DOMContentLoaded", syncProfileAccent, { once: true });
+  }
+
+  const MESSENGER_ORIGIN = "https://www.messenger.com";
+  const FACEBOOK_ORIGINS = new Set([
+    "https://www.facebook.com",
+    "https://web.facebook.com",
+  ]);
+  const ALLOWED_ORIGINS = new Set([MESSENGER_ORIGIN, ...FACEBOOK_ORIGINS]);
+  if (!ALLOWED_ORIGINS.has(window.location.origin)) return;
 
   const STYLE_ID = "duskbox-focus-css";
   const SPLIT_MARKER = "/* === DUSKBOX_FACEBOOK_FALLBACK_ONLY === */";

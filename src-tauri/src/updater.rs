@@ -554,7 +554,7 @@ pub fn open_or_focus_updater_window(app: &AppHandle) -> tauri::Result<WebviewWin
     #[cfg(not(dev))]
     let dev_url: Option<Url> = None;
 
-    let mut builder = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         UPDATER_WINDOW_LABEL,
         WebviewUrl::App(UPDATER_ASSET_PATH.into()),
@@ -583,9 +583,8 @@ pub fn open_or_focus_updater_window(app: &AppHandle) -> tauri::Result<WebviewWin
     })
     .on_new_window(|_url, _features| NewWindowResponse::Deny);
 
-    if let Ok(local_data_dir) = app.path().app_local_data_dir() {
-        builder = builder.data_directory(local_data_dir.join("webview2_updater"));
-    }
+    let local_data_dir = app.path().app_local_data_dir()?;
+    let builder = builder.data_directory(local_data_dir.join("webview2_updater"));
 
     let window = builder.build()?;
     let _ = window.set_theme(Some(Theme::Dark));
@@ -662,7 +661,7 @@ fn build_configured_updater(
     app.updater_builder()
         .on_before_exit(move || {
             tray::prepare_for_update_install(&before_exit_handle);
-            let _ = before_exit_handle.remove_tray_by_id(tray::TRAY_ID);
+            tray::remove_all_trays(&before_exit_handle);
             before_exit_handle.cleanup_before_exit();
         })
         .build()

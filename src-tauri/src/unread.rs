@@ -88,4 +88,32 @@ mod tests {
         assert_eq!(parse_unread_count("DuskBox — Offline"), None);
         assert!(!has_unread("DuskBox — Offline"));
     }
+
+    #[test]
+    fn ignores_duskbox_window_titles_and_handles_unicode_and_capped_counts() {
+        // DuskBox's own native titles and tray tooltips must never trigger false unread badges.
+        for title in [
+            "DuskBox",
+            "DuskBox [2]",
+            "DuskBox [2] — 3 unread messages",
+            "DuskBox — 1 unread message",
+            "[2] Messenger",
+            "Alex messaged you",
+            "（3） Messenger", // fullwidth parentheses
+            "(٣) Messenger",   // Arabic-Indic digit
+        ] {
+            assert_eq!(
+                parse_unread_count(title),
+                None,
+                "expected None for non-badge title {title:?}"
+            );
+            assert!(!has_unread(title), "expected false for {title:?}");
+        }
+
+        // Valid leading ASCII counts with Unicode suffixes, leading zeros, or high capped badges.
+        assert_eq!(parse_unread_count("(03) Messenger"), Some(3));
+        assert_eq!(parse_unread_count("(99+) Messenger"), Some(99));
+        assert_eq!(parse_unread_count("(2) Messenger — 日本語"), Some(2));
+        assert_eq!(parse_unread_count("(1) John sent a photo 📷"), Some(1));
+    }
 }
