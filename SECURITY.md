@@ -1,16 +1,17 @@
 # Security Policy and Technical Architecture
 
-This document describes the security architecture, multi-profile storage isolation, plugin trust boundaries, signed in-app auto-updater, automated CI release pipeline, verification steps, and vulnerability disclosure process for **DuskBox `v0.4.0`**.
+This document describes the security architecture, multi-profile storage isolation, native Win32 floating bubble isolation, plugin trust boundaries, signed in-app auto-updater, automated CI release pipeline, verification steps, and vulnerability disclosure process for **DuskBox `v0.5.0`**.
 
 ## Supported Versions and Platforms
 
 | Version | Supported | Target OS |
 | :--- | :--- | :--- |
-| `0.4.0` | Yes | Windows 10 and Windows 11 (64-bit) |
-| `0.3.1` | No (upgrade to `0.4.0`) | Legacy |
-| `0.3.0` | No (upgrade to `0.4.0`) | Legacy |
-| `0.2.0` | No (upgrade to `0.4.0`) | Legacy |
-| `0.1.0` | No (upgrade to `0.4.0`) | Legacy |
+| `0.5.0` | Yes | Windows 10 and Windows 11 (64-bit) |
+| `0.4.0` | No (upgrade to `0.5.0`) | Legacy |
+| `0.3.1` | No (upgrade to `0.5.0`) | Legacy |
+| `0.3.0` | No (upgrade to `0.5.0`) | Legacy |
+| `0.2.0` | No (upgrade to `0.5.0`) | Legacy |
+| `0.1.0` | No (upgrade to `0.5.0`) | Legacy |
 
 DuskBox targets **Windows 10 and Windows 11 (`x86_64`)**. Release builds are actively tested on Windows 11.
 
@@ -38,9 +39,9 @@ DuskBox is built with pure Rust (Edition 2024) and Tauri v2, with zero Node.js r
 * **Primary (`main`) default-path preservation:** DuskBox preserves the exact legacy WebView2 user data directory at `%LOCALAPPDATA%\io.github.kageforge.duskbox\webview2` for the Primary account (`DuskBox`) so upgrades from `v0.3.1` never log existing users out.
 * **Account 2 (`secondary`) isolated storage:** When the optional Second Account (`DuskBox [2]`) is enabled, its WebView2 user data directory is pinned exclusively to `%LOCALAPPDATA%\DuskBox\profile-secondary`. Cookies, local storage, IndexedDB, and Messenger E2EE sessions remain strictly isolated between Account 1, Account 2, and system browser profiles.
 * **Fail-closed directory isolation check (`src-tauri/src/profile.rs`):** `ProfileId::resolve_isolated_data_dir()` verifies that both base data directories are absolute and that the resolved Primary and Secondary paths are distinct and non-overlapping (neither equal nor nested) before any WebView2 window is created.
-* **Zero-idle-cost lifecycle and serialized teardown (`src-tauri/src/config.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/tray.rs`):** The `secondary_enabled` flag is stored locally in `%LOCALAPPDATA%\io.github.kageforge.duskbox\config.json` (default `false`, bounded 16 KB read limit, strict JSON object parsing with fail-closed fallback to `false`, and atomic write via an exclusively created sibling temp file, `sync_all()`, and `fs::rename`). When disabled, DuskBox creates neither the `secondary` WebView2 window nor its tray icon, incurring zero extra RAM overhead. Disabling Account 2 destroys the `secondary` window and removes its tray icon while leaving `%LOCALAPPDATA%\DuskBox\profile-secondary` intact so the saved session persists for future re-enabling. Rapid enable/disable toggles are coalesced onto a single serialized blocking worker (`SecondaryLifecycleCoordinator`) that waits up to 2 seconds for `WindowEvent::Destroyed` and Tauri window-map removal before any subsequent enable can run, preventing orphaned tray icons or teardown races.
+* **Zero-idle-cost lifecycle, serialized teardown, and `config.json` preferences (`src-tauri/src/config.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/tray.rs`):** Local preferences are stored in `%LOCALAPPDATA%\io.github.kageforge.duskbox\config.json` with a bounded 16 KB read limit (`MAX_CONFIG_BYTES`), strict JSON object parsing with fail-closed fallback to `AppConfig::default()`, serialized in-memory and disk updates (`AppState::update_config`), and atomic writes via an exclusively created sibling temp file (`create_new(true)`), `sync_all()`, and `fs::rename`. Persisted fields are limited strictly to `secondary_enabled` (default `false`), `bubble_snap_to_edge` (default `true`), and per-profile `primary` and `secondary` objects containing `bubble_enabled` (default `false`) and optional `bubble_position` (`Option<(i32, i32)>`, supporting negative multi-monitor coordinates and omitted when `None`). Upgrades from `v0.4.0` migrate cleanly with floating bubbles disabled by default. When disabled, DuskBox creates neither the `secondary` WebView2 window, its tray icon, nor any floating bubble HWND or worker thread, incurring zero extra RAM overhead. Disabling Account 2 destroys the `secondary` window, removes its tray icon, and destroys its floating bubble while preserving `%LOCALAPPDATA%\DuskBox\profile-secondary` and saved `bubble_position` coordinates for future re-enabling. Rapid enable/disable toggles are coalesced onto single serialized blocking workers (`SecondaryLifecycleCoordinator` waiting up to 2 seconds for `WindowEvent::Destroyed` and Tauri window-map removal, and per-profile `BubbleToggleCoordinator` for bubbles), preventing orphaned tray icons, leaked threads, or teardown races.
 * **Isolated local `updater` storage:** The dedicated local `updater` modal window uses a separate WebView2 user data directory at `%LOCALAPPDATA%\io.github.kageforge.duskbox\webview2_updater` (failing closed if `app_local_data_dir()` is unavailable), isolating it from both Messenger accounts' cookies and session storage.
-* **Local window state:** Window geometry (`SIZE`, `POSITION`, and `MAXIMIZED` only, excluding `VISIBLE`, `DECORATIONS`, and `FULLSCREEN`) for `main` and `secondary` is persisted locally via `tauri-plugin-window-state` in `%APPDATA%\io.github.kageforge.duskbox\.window-state.json` (with `updater` denylisted). When launched with `--minimized`, full state restoration is deferred per profile until the user opens that window so hidden startup never overwrites a saved maximized state.
+* **Local window state and Compact Popover geometry guard:** Window geometry (`SIZE`, `POSITION`, and `MAXIMIZED` only, excluding `VISIBLE`, `DECORATIONS`, and `FULLSCREEN`) for `main` and `secondary` is persisted locally via `tauri-plugin-window-state` in `%APPDATA%\io.github.kageforge.duskbox\.window-state.json` (with `updater` denylisted). When launched with `--minimized`, full state restoration is deferred per profile until the user opens that window so hidden startup never overwrites a saved maximized state. When a user opens a profile in Compact Popover Mode (`420x620` logical inner size, always-on-top) from its floating bubble, `PopoverGeometryTracker` (`src-tauri/src/bubble.rs`, `src-tauri/src/tray.rs`) snapshots normal desktop bounds before resizing and blocks `tauri-plugin-window-state` from persisting compact coordinates over saved desktop geometry (including during Secondary teardown and process quit).
 
 ### 3. Fail-Closed Rust Navigation, Popup, Offline Fallback, and Link-Shim Gatekeeping
 
@@ -64,7 +65,7 @@ DuskBox includes a Rust-driven in-app auto-updater (`src-tauri/src/updater.rs`) 
 * **Strict HTTPS endpoint:** Release metadata is fetched strictly over HTTPS from `https://github.com/Kage-forge/DuskBox/releases/latest/download/latest.json`. Release builds enforce TLS transport (`dangerousInsecureTransportProtocol` is never enabled).
 * **Cryptographic Minisign verification:** Every update package is cryptographically verified against the embedded Ed25519 Minisign public key (`minisign public key: EF00BD8DFC153EEE`) in `src-tauri/tauri.conf.json` before `update.install` is called. Signature mismatches, missing or malformed signatures, or insecure transport fail closed and abort installation without launching the installer.
 * **Isolated local updater window and XSS prevention:** The `updater` window runs in a separate WebView2 data directory (`webview2_updater`), disables drag-and-drop IPC, denies all popups (`NewWindowResponse::Deny`), and enforces `on_navigation` confinement strictly to `http://tauri.localhost/updater.html` in release builds (blocking queries, fragments, userinfo, non-default ports, and all external or loopback hosts). `ui/updater.js` uses `textContent` exclusively (zero `innerHTML` or HTML sinks) under `script-src 'self'` so untrusted release notes cannot inject markup or scripts.
-* **User-controlled installation and safe shutdown handoff:** A quiet background check runs 5 seconds after launch and opens the modal only when a newer version exists (staying silent when up to date or offline). Users can also trigger checks manually via **Check for Updates...** in the tray menu. Downloads begin only after clicking **Download & Install**. Only after download and Minisign verification succeed does Rust set `is_updating = true` (yielding close-to-tray interception across all profile windows), cancel all low-memory timers, persist window state safely, remove all active tray icons (`tray::remove_all_trays`), and hand off to the passive NSIS installer (`installMode: "passive"`).
+* **User-controlled installation and safe shutdown handoff:** A quiet background check runs 5 seconds after launch and opens the modal only when a newer version exists (staying silent when up to date or offline). Users can also trigger checks manually via **Check for Updates...** in the tray menu. Downloads begin only after clicking **Download & Install**. Only after download and Minisign verification succeed does Rust set `is_updating = true` (yielding close-to-tray interception across all profile windows), cancel all low-memory timers, destroy all active native floating bubbles (`tray::destroy_all_bubbles`), persist window state safely, remove all active tray icons (`tray::remove_all_trays`), and hand off to the passive NSIS installer (`installMode: "passive"`).
 
 ### 5. Top-Frame, Origin-Locked Injected Script Scope
 
@@ -75,16 +76,18 @@ DuskBox includes a Rust-driven in-app auto-updater (`src-tauri/src/updater.rs`) 
 * **Secondary-only CSS accent strip:** Strictly on the `secondary` window, injects a CSS-only 3px Amber/Gold (`#F59E0B`) top accent strip (`html::before`, `position: fixed`, `pointer-events: none`, style ID `duskbox-profile-accent-css`) without modifying DOM structure or intercepting pointer events. The Primary (`main`) window receives an empty accent string.
 * **Origin-split minimal focus styling:** On `https://www.messenger.com`, only outer-viewport scrollbar suppression is applied, leaving native Messenger UI and Communities controls untouched. On `https://www.facebook.com/messages` and `https://web.facebook.com/messages` fallback routes, global banner hiding and header height reclaim are added while preserving `role="dialog"` and `role="alertdialog"` modals (E2EE PIN prompts, 2FA challenges, calls, and media lightboxes).
 * **One-way Safe Mode toggle:** Exposes a non-writable, non-configurable `window.__duskboxSetSafeMode` function called solely from trusted Rust code via `webview.eval(...)` when the user toggles **Safe Mode** in the tray menu, applying consistently across all active profile windows.
-* **No JS-to-Rust IPC for external links or unread state:** External non-`_self` link clicks are routed through standard browser navigation into the Rust `on_navigation` gate. Unread counts are tracked independently per profile natively in Rust (`src-tauri/src/unread.rs`) from the `on_document_title_changed` callback.
+* **No JS-to-Rust IPC for external links or `document.title`-only unread counters:** External non-`_self` link clicks are routed through standard browser navigation into the Rust `on_navigation` gate. Unread counts for both system tray icons and floating bubble badges (`1`..`99+`) are parsed strictly in Rust (`src-tauri/src/unread.rs`) from WebView2's native `on_document_title_changed` callback (leading parenthesized positive ASCII count such as `(3) Messenger` or `(20+) Facebook`) and published via atomic per-profile state (`BubbleRuntimeBridge::unread_count`), with zero DOM scraping, zero message-content reading, and zero JS-to-Rust IPC.
 
-### 6. Isolated Windows FFI/COM and HKCU-Only Autostart
+### 6. Isolated Windows FFI/COM, Native Layered Bubbles, and HKCU-Only Autostart
 
-All `unsafe` Win32/COM calls are isolated inside `src-tauri/src/platform_win.rs` with explicit `// SAFETY:` invariants:
+All `unsafe` Win32/COM calls are isolated inside `src-tauri/src/platform_win.rs` and `src-tauri/src/bubble_win.rs` with explicit `// SAFETY:` invariants:
 
-* **Taskbar theme detection:** Read-only `RegGetValueW` (`RRF_RT_REG_DWORD`) on `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme` (defaults to dark theme when unavailable).
-* **Secondary window DWM visual distinction:** `DwmSetWindowAttribute` applies a warm Amber/Gold border (`DWMWA_BORDER_COLOR`, `#D97706`) and dark warm caption tint (`DWMWA_CAPTION_COLOR`, `#2B1D0B`) strictly to the Secondary HWND (`apply_secondary_window_tint`), failing gracefully on Windows 10 builds prior to Windows 11 22000.
-* **Per-profile WebView2 memory target and offline hook:** UI-thread COM calls (`ICoreWebView2_19::SetMemoryUsageTargetLevel`, `ICoreWebView2::add_NavigationCompleted`) with RAII COM refcounting, `CoTaskMemFree` cleanup via `take_pwstr`, per-profile UI-thread cancellation verification for each 60-second tray debounce timer (never calling `TrySuspend`, so unread title updates stay live on both accounts), and graceful fallback on older WebView2 runtimes lacking `ICoreWebView2_19`.
-* **HKCU-only quoted autostart:** Optional **Start with Windows** writes exclusively under `HKCU` (never `HKLM`): it manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DuskBox` with a fail-closed, explicitly double-quoted executable path (`"<exe_path>" --minimized`) to prevent CWE-428 unquoted-path issues, and reads/updates `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run\DuskBox` so Task Manager startup settings remain consistent.
+* **Taskbar theme detection (`platform_win.rs`):** Read-only `RegGetValueW` (`RRF_RT_REG_DWORD`) on `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme` (defaults to dark theme when unavailable).
+* **Secondary window DWM visual distinction (`platform_win.rs`):** `DwmSetWindowAttribute` applies a warm Amber/Gold border (`DWMWA_BORDER_COLOR`, `#D97706`) and dark warm caption tint (`DWMWA_CAPTION_COLOR`, `#2B1D0B`) strictly to the Secondary HWND (`apply_secondary_window_tint`), failing gracefully on Windows 10 builds prior to Windows 11 22000.
+* **Per-profile WebView2 memory target and offline hook (`platform_win.rs`):** UI-thread COM calls (`ICoreWebView2_19::SetMemoryUsageTargetLevel`, `ICoreWebView2::add_NavigationCompleted`) with RAII COM refcounting, `CoTaskMemFree` cleanup via `take_pwstr`, per-profile UI-thread cancellation verification for each 60-second tray debounce timer (never calling `TrySuspend`, so unread title updates stay live on both accounts), and graceful fallback on older WebView2 runtimes lacking `ICoreWebView2_19`.
+* **Isolated Win32 layered floating bubble module (`bubble_win.rs`, `bubble.rs`):** Optional per-account floating bubbles run strictly on demand (disabled by default, zero HWNDs and zero worker threads when off). Each enabled bubble runs on a dedicated worker thread using a stack-pinned `BubbleWindowState` with `Cell` interior mutability (preventing re-entrant `&mut` aliasing UB and `WM_NCDESTROY` use-after-free) and creates a frameless per-pixel alpha `WS_POPUP` window (`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`). Pure-Rust anti-aliased rendering (`bubble::render_bubble_bgra`) writes a premultiplied 32bpp BGRA bitmap pushed through RAII-managed GDI handles (`OwnedScreenDc`, `OwnedMemDc`, `OwnedBitmap`) and `UpdateLayeredWindow`. Focus-stealing messages (`WM_MOUSEACTIVATE` returning `MA_NOACTIVATE`, `WM_NCACTIVATE` returning `0`) and external `WM_CLOSE` are explicitly guarded. When dragging a bubble with its Compact Popover open, `reposition_coupled_popover` verifies `IsWindow`, same-process ownership (`GetWindowThreadProcessId` matching `std::process::id()`), and `IsWindowVisible` before repositioning asynchronously with `SetWindowPos(..., SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS)`.
+* **RAII-scoped `WH_MOUSE_LL` outside-click menu dismissal hook (`bubble_win.rs`):** To dismiss a bubble's native right-click context menu (`TrackPopupMenuEx`) when clicking outside it without stealing foreground focus from active apps or fullscreen games, `ScopedMenuDismissHook` installs a thread-local low-level mouse hook (`WH_MOUSE_LL`) strictly for the blocking duration of `TrackPopupMenuEx` and unhooks it immediately in `Drop` (`UnhookWindowsHookEx`). Its callback (`menu_mouse_ll_proc`) checks only whether a mouse button down coordinate (`WM_LBUTTONDOWN`, `WM_RBUTTONDOWN`, `WM_MBUTTONDOWN`, `WM_XBUTTONDOWN`) lies outside the bubble thread's own visible `#32768` popup menu rectangle (via `EnumThreadWindows`), posts `WM_CANCELMODE` to its own bubble HWND so `EndMenu()` closes the menu cleanly, and always passes every event unmodified via `CallNextHookEx`. Zero mouse coordinates, clicks, or keyboard inputs are ever logged, stored, swallowed, or transmitted, and re-entrant menu invocations are blocked via `BubbleThreadControl::try_enter_menu`.
+* **HKCU-only quoted autostart (`platform_win.rs`):** Optional **Start with Windows** writes exclusively under `HKCU` (never `HKLM`): it manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DuskBox` with a fail-closed, explicitly double-quoted executable path (`"<exe_path>" --minimized`) to prevent CWE-428 unquoted-path issues, and reads/updates `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run\DuskBox` so Task Manager startup settings remain consistent.
 
 ### 7. Zero Telemetry
 
@@ -96,7 +99,7 @@ All `unsafe` Win32/COM calls are isolated inside `src-tauri/src/platform_win.rs`
 ### 8. Automated GitHub Actions CI and Supply-Chain Hardening
 
 * **Continuous Integration (`.github/workflows/ci.yml`):** Every push and pull request to `main` runs on `windows-latest` with read-only permissions (`contents: read`) and SHA-pinned GitHub Actions, enforcing `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo audit`.
-* **Automated Signed Draft Release Pipeline (`.github/workflows/release.yml`):** Tag pushes (`v*`) and manual workflow dispatches enforce exact version sync across `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, the Git tag, and the built installer filename, then build `DuskBox_0.4.0_x64-setup.exe`, its Minisign signature (`DuskBox_0.4.0_x64-setup.exe.sig`), `latest.json`, and `SHA256SUMS.txt` on clean `windows-latest` runners using SHA-pinned actions, a pinned pure-Rust `tauri-cli` (`=2.13.0 --locked`), path remapping (`CARGO_ENCODED_RUSTFLAGS` with `--remap-path-prefix`), and an automated ASCII/UTF-16LE binary scan verifying zero leaked runner or user paths in `duskbox.exe`.
+* **Automated Signed Draft Release Pipeline (`.github/workflows/release.yml`):** Tag pushes (`v*`) and manual workflow dispatches enforce exact version sync across `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, the Git tag, and the built installer filename, then build `DuskBox_0.5.0_x64-setup.exe`, its Minisign signature (`DuskBox_0.5.0_x64-setup.exe.sig`), `latest.json`, and `SHA256SUMS.txt` on clean `windows-latest` runners using SHA-pinned actions, a pinned pure-Rust `tauri-cli` (`=2.13.0 --locked`), path remapping (`CARGO_ENCODED_RUSTFLAGS` with `--remap-path-prefix`), and an automated ASCII/UTF-16LE binary scan verifying zero leaked runner or user paths in `duskbox.exe`.
 * **Scoped signing secret handling:** `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` are scoped exclusively via `env:` to the single build step, never echoed to logs, and fail closed if the signing key is missing.
 * **Cryptographic Provenance Attestation:** Before creating or updating a draft GitHub Release (refusing to overwrite already-published releases), the workflow generates `SHA256SUMS.txt` and signs a GitHub Artifact Attestation (`actions/attest-build-provenance`) binding the installer binary to its exact commit and workflow run.
 
@@ -122,22 +125,22 @@ cargo audit
 cargo tauri build --bundles nsis
 ```
 
-Local unsigned builds from source can pass `--config '{"bundle":{"createUpdaterArtifacts":false}}'` if `TAURI_SIGNING_PRIVATE_KEY` is not set. The NSIS installer is written to `src-tauri/target/release/bundle/nsis/DuskBox_0.4.0_x64-setup.exe`.
+Local unsigned builds from source can pass `--config '{"bundle":{"createUpdaterArtifacts":false}}'` if `TAURI_SIGNING_PRIVATE_KEY` is not set. The NSIS installer is written to `src-tauri/target/release/bundle/nsis/DuskBox_0.5.0_x64-setup.exe`.
 
 ## Verifying Release Integrity and Build Provenance
 
 Before running a downloaded release installer, compute its SHA-256 hash in PowerShell:
 
 ```powershell
-Get-FileHash .\DuskBox_0.4.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\DuskBox_0.5.0_x64-setup.exe -Algorithm SHA256
 ```
 
-Confirm that the output matches `SHA256SUMS.txt` on the [GitHub Releases page](https://github.com/Kage-forge/DuskBox/releases) for `v0.4.0`.
+Confirm that the output matches `SHA256SUMS.txt` on the [GitHub Releases page](https://github.com/Kage-forge/DuskBox/releases) for `v0.5.0`.
 
 To cryptographically verify that the installer was built by DuskBox's official GitHub Actions workflow from this repository's public source, verify its GitHub build provenance attestation with GitHub CLI:
 
 ```powershell
-gh attestation verify .\DuskBox_0.4.0_x64-setup.exe --repo Kage-forge/DuskBox
+gh attestation verify .\DuskBox_0.5.0_x64-setup.exe --repo Kage-forge/DuskBox
 ```
 
 ## Reporting a Vulnerability
@@ -147,7 +150,7 @@ gh attestation verify .\DuskBox_0.4.0_x64-setup.exe --repo Kage-forge/DuskBox
 
 Include as much of the following detail as possible:
 
-* DuskBox version (for example, `0.4.0`) and Windows 10/11 build number
+* DuskBox version (for example, `0.5.0`) and Windows 10/11 build number
 * Clear reproduction steps or a minimal proof of concept
 * Expected security boundary versus observed behavior
 * Potential impact (such as navigation gate bypass, updater signature bypass, popup escape, cross-profile session exposure, or storage isolation bypass)

@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::profile::ProfileId;
+
 /// Local JSON preference filename stored inside `%LOCALAPPDATA%\io.github.kageforge.duskbox\`.
 pub const CONFIG_FILE_NAME: &str = "config.json";
 
@@ -14,14 +16,89 @@ pub const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const fn default_bubble_snap_to_edge() -> bool {
+    true
+}
+
+/// Per-profile persisted floating bubble preferences.
+///
+/// Defaults to `bubble_enabled = false` (opt-in, zero RAM when OFF) and `bubble_position = None`
+/// (places first-run bubbles in non-overlapping right-edge slots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProfileBubbleConfig {
+    #[serde(default)]
+    pub bubble_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bubble_position: Option<(i32, i32)>,
+}
+
 /// Persisted DuskBox local preferences.
 ///
-/// Defaults to `secondary_enabled = false` so users who never enable Account 2 incur zero
-/// idle WebView2 RAM overhead and see only a single system tray icon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Defaults to `secondary_enabled = false`, per-profile `bubble_enabled = false`, and
+/// `bubble_snap_to_edge = true` so upgrades from v0.4.0 incur zero idle overhead while
+/// preserving backward compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub secondary_enabled: bool,
+    #[serde(default = "default_bubble_snap_to_edge")]
+    pub bubble_snap_to_edge: bool,
+    #[serde(default)]
+    pub primary: ProfileBubbleConfig,
+    #[serde(default)]
+    pub secondary: ProfileBubbleConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            secondary_enabled: false,
+            bubble_snap_to_edge: default_bubble_snap_to_edge(),
+            primary: ProfileBubbleConfig::default(),
+            secondary: ProfileBubbleConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Returns the persisted floating bubble settings for `profile`.
+    #[must_use]
+    pub const fn profile_bubble(&self, profile: ProfileId) -> &ProfileBubbleConfig {
+        match profile {
+            ProfileId::Primary => &self.primary,
+            ProfileId::Secondary => &self.secondary,
+        }
+    }
+
+    /// Returns a mutable reference to the persisted floating bubble settings for `profile`.
+    pub const fn profile_bubble_mut(&mut self, profile: ProfileId) -> &mut ProfileBubbleConfig {
+        match profile {
+            ProfileId::Primary => &mut self.primary,
+            ProfileId::Secondary => &mut self.secondary,
+        }
+    }
+
+    /// Returns whether the floating bubble is enabled for `profile`.
+    #[must_use]
+    pub const fn bubble_enabled(&self, profile: ProfileId) -> bool {
+        self.profile_bubble(profile).bubble_enabled
+    }
+
+    /// Updates whether the floating bubble is enabled for `profile` without wiping its saved position.
+    pub const fn set_bubble_enabled(&mut self, profile: ProfileId, enabled: bool) {
+        self.profile_bubble_mut(profile).bubble_enabled = enabled;
+    }
+
+    /// Returns the saved physical screen coordinates for `profile`'s bubble, if any.
+    #[must_use]
+    pub const fn bubble_position(&self, profile: ProfileId) -> Option<(i32, i32)> {
+        self.profile_bubble(profile).bubble_position
+    }
+
+    /// Saves physical screen coordinates for `profile`'s bubble.
+    pub const fn set_bubble_position(&mut self, profile: ProfileId, pos: Option<(i32, i32)>) {
+        self.profile_bubble_mut(profile).bubble_position = pos;
+    }
 }
 
 /// Resolves the local configuration file path inside `app_local_data_dir`.
@@ -183,53 +260,91 @@ mod tests {
     }
 
     #[test]
-    fn default_config_disables_secondary_for_zero_idle_cost() {
+    fn default_config_disables_secondary_and_bubbles_with_snap_enabled() {
         let cfg = AppConfig::default();
         assert!(!cfg.secondary_enabled);
+        assert!(cfg.bubble_snap_to_edge);
+        assert!(!cfg.bubble_enabled(ProfileId::Primary));
+        assert!(!cfg.bubble_enabled(ProfileId::Secondary));
+        assert_eq!(cfg.bubble_position(ProfileId::Primary), None);
+        assert_eq!(cfg.bubble_position(ProfileId::Secondary), None);
 
         // Empty JSON object or unknown extra fields deserialize safely to defaults.
         assert_eq!(
             parse_config("{}").unwrap_or_else(|err| panic!("empty object must parse: {err}")),
-            AppConfig {
-                secondary_enabled: false
-            }
+            AppConfig::default()
         );
         assert_eq!(
             parse_config(r#"{"future_flag": true}"#)
                 .unwrap_or_else(|err| panic!("forward-compatible JSON must parse: {err}")),
-            AppConfig {
-                secondary_enabled: false
-            }
+            AppConfig::default()
         );
     }
 
     #[test]
-    fn config_round_trips_and_overwrites_atomically() {
+    fn v040_config_migrates_cleanly_with_v050_bubble_defaults() {
+        let migrated_on = parse_config(r#"{"secondary_enabled": true}"#)
+            .unwrap_or_else(|err| panic!("v0.4.0 config must migrate cleanly: {err}"));
+        assert!(migrated_on.secondary_enabled);
+        assert!(migrated_on.bubble_snap_to_edge);
+        assert!(!migrated_on.bubble_enabled(ProfileId::Primary));
+        assert!(!migrated_on.bubble_enabled(ProfileId::Secondary));
+        assert_eq!(migrated_on.bubble_position(ProfileId::Primary), None);
+        assert_eq!(migrated_on.bubble_position(ProfileId::Secondary), None);
+
+        let migrated_off = parse_config(r#"{"secondary_enabled": false}"#)
+            .unwrap_or_else(|err| panic!("v0.4.0 config must migrate cleanly: {err}"));
+        assert_eq!(migrated_off, AppConfig::default());
+
+        // Partial v0.5.0 config (only primary bubble enabled) preserves defaults for other fields.
+        let partial = parse_config(r#"{"primary": {"bubble_enabled": true}}"#)
+            .unwrap_or_else(|err| panic!("partial v0.5.0 config must parse: {err}"));
+        assert!(!partial.secondary_enabled);
+        assert!(partial.bubble_snap_to_edge);
+        assert!(partial.bubble_enabled(ProfileId::Primary));
+        assert!(!partial.bubble_enabled(ProfileId::Secondary));
+        assert_eq!(partial.bubble_position(ProfileId::Primary), None);
+    }
+
+    #[test]
+    fn config_round_trips_bubble_settings_including_negative_multimonitor_coords() {
         let dir = unique_test_dir("roundtrip");
         let path = config_file_path(&dir);
 
-        // Missing file loads cleanly as default (`secondary_enabled: false`).
-        assert_eq!(
-            load_config_from_path(&path),
-            AppConfig {
-                secondary_enabled: false
-            }
-        );
+        // Missing file loads cleanly as default.
+        assert_eq!(load_config_from_path(&path), AppConfig::default());
 
-        let enabled = AppConfig {
+        let mut custom = AppConfig {
             secondary_enabled: true,
+            bubble_snap_to_edge: false,
+            primary: ProfileBubbleConfig {
+                bubble_enabled: true,
+                bubble_position: Some((-1850, 240)),
+            },
+            secondary: ProfileBubbleConfig {
+                bubble_enabled: true,
+                bubble_position: Some((1840, 432)),
+            },
         };
-        save_config_to_path(&path, &enabled)
+        save_config_to_path(&path, &custom)
             .unwrap_or_else(|err| panic!("initial config save must succeed: {err}"));
-        assert_eq!(load_config_from_path(&path), enabled);
+        assert_eq!(load_config_from_path(&path), custom);
 
-        // Overwriting existing file atomically succeeds and leaves no stray `.tmp` files.
-        let disabled = AppConfig {
-            secondary_enabled: false,
-        };
-        save_config_to_path(&path, &disabled)
+        // Disabling Secondary (or hiding its bubble) preserves its saved position when updated properly.
+        custom.secondary_enabled = false;
+        custom.set_bubble_enabled(ProfileId::Primary, false);
+        save_config_to_path(&path, &custom)
             .unwrap_or_else(|err| panic!("overwrite config save must succeed: {err}"));
-        assert_eq!(load_config_from_path(&path), disabled);
+        let reloaded = load_config_from_path(&path);
+        assert_eq!(reloaded, custom);
+        assert_eq!(
+            reloaded.bubble_position(ProfileId::Primary),
+            Some((-1850, 240))
+        );
+        assert_eq!(
+            reloaded.bubble_position(ProfileId::Secondary),
+            Some((1840, 432))
+        );
 
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap_or_else(|err| panic!("test dir must be readable: {err}"))
@@ -250,12 +365,7 @@ mod tests {
         fs::write(&path, "{not valid json!!!")
             .unwrap_or_else(|err| panic!("corrupt fixture write must succeed: {err}"));
 
-        assert_eq!(
-            load_config_from_path(&path),
-            AppConfig {
-                secondary_enabled: false
-            }
-        );
+        assert_eq!(load_config_from_path(&path), AppConfig::default());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -266,6 +376,10 @@ mod tests {
             r#"{"secondary_enabled": "true"}"#,
             r#"{"secondary_enabled": 1}"#,
             r#"{"secondary_enabled": null}"#,
+            r#"{"bubble_snap_to_edge": "false"}"#,
+            r#"{"primary": {"bubble_enabled": "yes"}}"#,
+            r#"{"secondary": {"bubble_position": [100]}}"#,
+            r#"{"secondary": {"bubble_position": ["x", "y"]}}"#,
             "[]",
             "[true]",
             "true",
@@ -319,11 +433,16 @@ mod tests {
         fs::write(&e2ee_file, e2ee_payload)
             .unwrap_or_else(|err| panic!("e2ee fixture write must succeed: {err}"));
 
-        // Repeatedly enable and disable Second Account across 10 full cycles.
+        // Repeatedly enable and disable Second Account across 10 full cycles while keeping saved bubble coords.
         for cycle in 0..10 {
             let enabled = cycle % 2 == 0;
             let cfg = AppConfig {
                 secondary_enabled: enabled,
+                secondary: ProfileBubbleConfig {
+                    bubble_enabled: true,
+                    bubble_position: Some((1840, 432)),
+                },
+                ..AppConfig::default()
             };
             save_config_to_path(&config_path, &cfg).unwrap_or_else(|err| {
                 panic!("cycle {cycle} save (enabled={enabled}) must succeed: {err}")
@@ -364,6 +483,7 @@ mod tests {
 
         let enabled = AppConfig {
             secondary_enabled: true,
+            ..AppConfig::default()
         };
         save_config_to_path(&path, &enabled)
             .unwrap_or_else(|err| panic!("Unicode path with spaces must save cleanly: {err}"));
@@ -374,5 +494,55 @@ mod tests {
         assert!(save_config_to_path(Path::new(r"C:\"), &enabled).is_err());
 
         let _ = fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+    }
+
+    #[test]
+    fn v040_config_file_on_disk_migrates_with_bubble_defaults_and_persists_snap_toggle() {
+        let dir = unique_test_dir("v040_disk_migration");
+        let path = config_file_path(&dir);
+        fs::create_dir_all(&dir)
+            .unwrap_or_else(|err| panic!("test dir creation must succeed: {err}"));
+
+        // Write an exact v0.4.0 config.json payload to disk.
+        fs::write(&path, "{\n  \"secondary_enabled\": true\n}\n")
+            .unwrap_or_else(|err| panic!("v0.4.0 fixture write must succeed: {err}"));
+
+        let mut migrated = load_config_from_path(&path);
+        assert!(migrated.secondary_enabled);
+        assert!(migrated.bubble_snap_to_edge);
+        assert!(!migrated.bubble_enabled(ProfileId::Primary));
+        assert!(!migrated.bubble_enabled(ProfileId::Secondary));
+        assert_eq!(migrated.bubble_position(ProfileId::Primary), None);
+        assert_eq!(migrated.bubble_position(ProfileId::Secondary), None);
+
+        // Persist Snap to Screen Edge = false, verify round-trip, then re-enable.
+        migrated.bubble_snap_to_edge = false;
+        save_config_to_path(&path, &migrated)
+            .unwrap_or_else(|err| panic!("saving snap=false must succeed: {err}"));
+        let reloaded_off = load_config_from_path(&path);
+        assert!(!reloaded_off.bubble_snap_to_edge);
+        assert!(reloaded_off.secondary_enabled);
+
+        migrated.bubble_snap_to_edge = true;
+        save_config_to_path(&path, &migrated)
+            .unwrap_or_else(|err| panic!("saving snap=true must succeed: {err}"));
+        let reloaded_on = load_config_from_path(&path);
+        assert!(reloaded_on.bubble_snap_to_edge);
+
+        // Explicit JSON null for bubble_position deserializes cleanly and is omitted on re-save.
+        let with_null = parse_config(
+            r#"{"secondary_enabled": false, "primary": {"bubble_enabled": true, "bubble_position": null}}"#,
+        )
+        .unwrap_or_else(|err| panic!("explicit null bubble_position must parse: {err}"));
+        assert!(with_null.bubble_enabled(ProfileId::Primary));
+        assert_eq!(with_null.bubble_position(ProfileId::Primary), None);
+        let serialized = serialize_config(&with_null)
+            .unwrap_or_else(|err| panic!("config must serialize cleanly: {err}"));
+        assert!(
+            !serialized.contains("bubble_position"),
+            "None bubble_position should be omitted via skip_serializing_if"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

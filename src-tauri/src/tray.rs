@@ -1,15 +1,21 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 use tauri_plugin_window_state::{AppHandleExt as WindowStateAppExt, StateFlags, WindowExt};
 use url::Url;
 
+use crate::bubble::{
+    self, NormalWindowSnapshot, POPOVER_LOGICAL_HEIGHT, POPOVER_LOGICAL_WIDTH,
+    PopoverGeometryTracker, ScreenPoint, ScreenSize,
+};
+use crate::bubble_win::{BubbleManager, BubbleRuntimeBridge};
+use crate::config::{self, AppConfig};
 use crate::nav_gate;
 use crate::platform_win::{self, MemoryTarget, TaskbarTheme};
 use crate::profile::{PRIMARY_TRAY_ID, PRIMARY_WINDOW_LABEL, ProfileId, SECONDARY_TRAY_ID};
@@ -28,6 +34,7 @@ pub const LOW_MEMORY_DEBOUNCE: Duration = Duration::from_secs(60);
 pub const SECONDARY_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MENU_PRIMARY_TOGGLE_VISIBILITY: &str = "primary:toggle_visibility";
+const MENU_PRIMARY_TOGGLE_BUBBLE: &str = "primary:toggle_bubble";
 const MENU_PRIMARY_TOGGLE_SECONDARY: &str = "primary:toggle_secondary";
 const MENU_PRIMARY_AUTOSTART: &str = "primary:autostart";
 const MENU_PRIMARY_SAFE_MODE: &str = "primary:safe_mode";
@@ -36,6 +43,7 @@ const MENU_PRIMARY_CHECK_UPDATES: &str = "primary:check_updates";
 const MENU_PRIMARY_QUIT: &str = "primary:quit";
 
 const MENU_SECONDARY_TOGGLE_VISIBILITY: &str = "secondary:toggle_visibility";
+const MENU_SECONDARY_TOGGLE_BUBBLE: &str = "secondary:toggle_bubble";
 const MENU_SECONDARY_RELOAD_MESSAGES: &str = "secondary:reload_messages";
 const MENU_SECONDARY_DISABLE: &str = "secondary:disable";
 
@@ -65,14 +73,38 @@ pub fn window_state_flags() -> StateFlags {
     StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
 }
 
-/// Independent per-profile runtime state (ready for v0.5.0 per-profile floating bubbles).
-#[derive(Default)]
+/// Independent per-profile runtime state (tray unread tracking, memory timer, bubble bridge,
+/// and Compact Popover vs Normal window geometry protection).
 pub struct ProfileState {
     pub unread_count: AtomicU32,
     pub pending_state_restore: AtomicBool,
     pub allow_offline_fallback: AtomicBool,
     memory_timer_gen: AtomicU64,
     memory_cancel: Mutex<Option<mpsc::Sender<()>>>,
+    bubble_bridge: Arc<BubbleRuntimeBridge>,
+    popover_geometry: Mutex<PopoverGeometryTracker>,
+    /// Preserves window-state save protection across `reset_runtime()` if a profile window
+    /// vanished or failed hidden normal-bounds restoration while in Compact Popover Mode.
+    unrestored_popover_cache_guard: AtomicBool,
+    last_normal_bounds: Mutex<Option<(i32, i32, u32, u32)>>,
+    bubble_menu_toggle: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+}
+
+impl Default for ProfileState {
+    fn default() -> Self {
+        Self {
+            unread_count: AtomicU32::new(0),
+            pending_state_restore: AtomicBool::new(false),
+            allow_offline_fallback: AtomicBool::new(false),
+            memory_timer_gen: AtomicU64::new(0),
+            memory_cancel: Mutex::new(None),
+            bubble_bridge: Arc::new(BubbleRuntimeBridge::new(true)),
+            popover_geometry: Mutex::new(PopoverGeometryTracker::default()),
+            unrestored_popover_cache_guard: AtomicBool::new(false),
+            last_normal_bounds: Mutex::new(None),
+            bubble_menu_toggle: Mutex::new(None),
+        }
+    }
 }
 
 impl ProfileState {
@@ -80,6 +112,136 @@ impl ProfileState {
         match self.memory_cancel.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_popover_geometry(&self) -> std::sync::MutexGuard<'_, PopoverGeometryTracker> {
+        match self.popover_geometry.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_normal_bounds(&self) -> std::sync::MutexGuard<'_, Option<(i32, i32, u32, u32)>> {
+        match self.last_normal_bounds.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_bubble_menu_toggle(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<CheckMenuItem<tauri::Wry>>> {
+        match self.bubble_menu_toggle.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Returns this profile's shared lock-free bubble runtime bridge.
+    #[must_use]
+    pub fn bubble_bridge(&self) -> Arc<BubbleRuntimeBridge> {
+        Arc::clone(&self.bubble_bridge)
+    }
+
+    /// Sets or clears the live Win32 HWND used for coupled dragging in Compact Popover Mode.
+    pub fn set_popover_hwnd(&self, raw_hwnd: isize) {
+        self.bubble_bridge
+            .popover_hwnd
+            .store(raw_hwnd, Ordering::Release);
+    }
+
+    /// Returns `true` while this profile's window is actively open in Compact Popover Mode.
+    #[must_use]
+    pub fn is_compact_popover(&self) -> bool {
+        self.lock_popover_geometry().is_compact_popover()
+    }
+
+    /// Returns `true` when this profile currently holds compact popover geometry (or an
+    /// unrestored popover cache entry) that must not be persisted over normal desktop bounds by
+    /// `tauri-plugin-window-state`.
+    #[must_use]
+    pub fn blocks_window_state_save(&self) -> bool {
+        self.lock_popover_geometry().blocks_window_state_save()
+            || self.unrestored_popover_cache_guard.load(Ordering::Acquire)
+    }
+
+    /// Marks that `tauri-plugin-window-state`'s in-memory cache for this profile may still contain
+    /// compact popover bounds after window teardown (persists across `reset_runtime()` until the
+    /// profile window is cleanly re-created and restored).
+    pub fn mark_unrestored_popover_cache_guard(&self) {
+        self.unrestored_popover_cache_guard
+            .store(true, Ordering::Release);
+    }
+
+    /// Clears any lingering unrestored popover cache guard once normal window state is restored.
+    pub fn clear_unrestored_popover_cache_guard(&self) {
+        self.unrestored_popover_cache_guard
+            .store(false, Ordering::Release);
+    }
+
+    /// Extracts the saved normal desktop snapshot when a profile is being destroyed while still
+    /// carrying compact popover geometry, clearing the live popover HWND and active popover mode.
+    #[must_use]
+    pub fn prepare_hidden_normal_restore(&self) -> Option<NormalWindowSnapshot> {
+        self.set_popover_hwnd(0);
+        let mut tracker = self.lock_popover_geometry();
+        if !tracker.blocks_window_state_save() {
+            return None;
+        }
+        let snapshot = tracker.enter_normal_mode();
+        drop(tracker);
+        snapshot.or_else(|| {
+            self.last_normal_bounds()
+                .map(|(x, y, width, height)| NormalWindowSnapshot {
+                    x,
+                    y,
+                    width: width.max(420),
+                    height: height.max(560),
+                    maximized: false,
+                })
+        })
+    }
+
+    /// Records the latest unmaximized normal desktop window bounds for snapshot restoration.
+    pub fn record_normal_bounds(&self, x: i32, y: i32, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            *self.lock_normal_bounds() = Some((x, y, width, height));
+        }
+    }
+
+    /// Returns the most recently observed unmaximized normal desktop bounds, if any.
+    #[must_use]
+    pub fn last_normal_bounds(&self) -> Option<(i32, i32, u32, u32)> {
+        *self.lock_normal_bounds()
+    }
+
+    /// Transitions into Compact Popover Mode, snapshotting normal bounds if not already saved.
+    pub fn begin_compact_popover(&self, snapshot: NormalWindowSnapshot) -> bool {
+        self.lock_popover_geometry().begin_compact_popover(snapshot)
+    }
+
+    /// Marks an active Compact Popover as hidden to tray while keeping normal snapshot protected.
+    pub fn exit_popover_to_tray(&self) -> bool {
+        self.lock_popover_geometry().exit_popover_to_tray()
+    }
+
+    /// Exits Compact Popover Mode back to Normal desktop mode, returning any snapshot to restore.
+    pub fn enter_normal_mode(&self) -> Option<NormalWindowSnapshot> {
+        self.lock_popover_geometry().enter_normal_mode()
+    }
+
+    fn set_bubble_menu_toggle(&self, item: Option<CheckMenuItem<tauri::Wry>>) {
+        *self.lock_bubble_menu_toggle() = item;
+    }
+
+    /// Synchronizes this profile's `Floating Bubble` tray menu checkbox with runtime state.
+    pub fn sync_bubble_menu_checked(&self, enabled: bool) {
+        let guard = self.lock_bubble_menu_toggle();
+        if let Some(item) = guard.as_ref()
+            && let Err(err) = item.set_checked(enabled)
+        {
+            eprintln!("DuskBox: failed to sync Floating Bubble menu checkbox: {err}");
         }
     }
 
@@ -121,8 +283,12 @@ impl ProfileState {
     pub fn reset_runtime(&self) {
         let _ = self.cancel_memory_timer();
         self.unread_count.store(0, Ordering::Release);
+        self.bubble_bridge.unread_count.store(0, Ordering::Release);
+        self.bubble_bridge.popover_hwnd.store(0, Ordering::Release);
         self.pending_state_restore.store(false, Ordering::Release);
         self.allow_offline_fallback.store(false, Ordering::Release);
+        self.lock_popover_geometry().reset();
+        *self.lock_normal_bounds() = None;
     }
 }
 
@@ -325,6 +491,8 @@ pub struct AppState {
     pub taskbar_is_light: AtomicBool,
     pub secondary_enabled: AtomicBool,
     pub is_updating: AtomicBool,
+    config: Mutex<AppConfig>,
+    bubbles: BubbleManager,
     secondary_lifecycle: SecondaryLifecycleCoordinator,
     secondary_menu_toggle: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
@@ -333,17 +501,72 @@ impl AppState {
     /// Creates an [`AppState`] pre-populated with the persisted `secondary_enabled` flag.
     #[must_use]
     pub fn with_secondary_enabled(secondary_enabled: bool) -> Self {
-        let state = Self::default();
+        Self::from_config(AppConfig {
+            secondary_enabled,
+            ..AppConfig::default()
+        })
+    }
+
+    /// Creates an [`AppState`] initialized from a full persisted [`AppConfig`].
+    #[must_use]
+    pub fn from_config(app_config: AppConfig) -> Self {
+        let state = Self {
+            config: Mutex::new(app_config),
+            ..Self::default()
+        };
         state
             .secondary_enabled
-            .store(secondary_enabled, Ordering::Release);
+            .store(app_config.secondary_enabled, Ordering::Release);
+        state.sync_snap_to_edge_bridges(app_config.bubble_snap_to_edge);
         state
+    }
+
+    fn lock_config(&self) -> std::sync::MutexGuard<'_, AppConfig> {
+        match self.config.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Returns a consistent snapshot of the persisted [`AppConfig`].
+    #[must_use]
+    pub fn config_snapshot(&self) -> AppConfig {
+        *self.lock_config()
+    }
+
+    /// Atomically mutates the in-memory [`AppConfig`] and persists it to disk under a single lock
+    /// so concurrent updates (e.g. bubble drag + Account 2 toggle) can never clobber each other.
+    pub fn update_config<F>(&self, app: &AppHandle, mutate: F) -> Result<AppConfig, String>
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        let mut guard = self.lock_config();
+        mutate(&mut guard);
+        let snapshot = *guard;
+        config::save_app_config(app, &snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Synchronizes the cached `snap_to_edge` atomic flag on both profiles' bubble bridges.
+    pub fn sync_snap_to_edge_bridges(&self, enabled: bool) {
+        for profile in ProfileId::ALL {
+            self.profile(profile)
+                .bubble_bridge
+                .snap_to_edge
+                .store(enabled, Ordering::Release);
+        }
     }
 
     /// Returns the independent [`ProfileState`] for `profile`.
     #[must_use]
     pub fn profile(&self, profile: ProfileId) -> &ProfileState {
         &self.profiles[profile.index()]
+    }
+
+    /// Returns the native Win32 floating bubble manager.
+    #[must_use]
+    pub fn bubbles(&self) -> &BubbleManager {
+        &self.bubbles
     }
 
     /// Returns the serialized lifecycle coordinator for the Secondary profile window & tray.
@@ -383,6 +606,17 @@ impl AppState {
         })
     }
 
+    /// Returns `true` if any profile has deferred `--minimized` restoration OR active/un-restored
+    /// compact popover geometry, preventing `tauri-plugin-window-state` from overwriting saved
+    /// normal desktop geometry (including on quit).
+    #[must_use]
+    pub fn any_protected_window_geometry(&self) -> bool {
+        ProfileId::ALL.iter().any(|&p| {
+            let prof = self.profile(p);
+            prof.pending_state_restore.load(Ordering::Acquire) || prof.blocks_window_state_save()
+        })
+    }
+
     /// Applies a taskbar theme change. Returns `Some(theme)` only when the theme actually changed.
     fn transition_theme(&self, current_theme: TaskbarTheme) -> Option<TaskbarTheme> {
         let is_light = current_theme == TaskbarTheme::Light;
@@ -407,6 +641,10 @@ impl AppState {
             .profile(profile)
             .unread_count
             .swap(unread_count, Ordering::AcqRel);
+        self.profile(profile)
+            .bubble_bridge
+            .unread_count
+            .store(unread_count, Ordering::Release);
 
         let theme_changed = prev_theme_light != is_light;
         let tooltip_changed = prev_count != unread_count;
@@ -463,7 +701,11 @@ pub const fn select_tray_icon_bytes(
 }
 
 /// Initializes the Primary Windows system tray icon and context menu.
-pub fn setup_primary_tray(app: &AppHandle, secondary_enabled: bool) -> tauri::Result<()> {
+pub fn setup_primary_tray(
+    app: &AppHandle,
+    secondary_enabled: bool,
+    primary_bubble_enabled: bool,
+) -> tauri::Result<()> {
     let initial_theme = platform_win::detect_taskbar_theme();
     if let Some(state) = app.try_state::<AppState>() {
         state
@@ -478,6 +720,14 @@ pub fn setup_primary_tray(app: &AppHandle, secondary_enabled: bool) -> tauri::Re
         MENU_PRIMARY_TOGGLE_VISIBILITY,
         "Show / Hide DuskBox",
         true,
+        None::<&str>,
+    )?;
+    let bubble_item = CheckMenuItem::with_id(
+        app,
+        MENU_PRIMARY_TOGGLE_BUBBLE,
+        "Floating Bubble",
+        true,
+        primary_bubble_enabled,
         None::<&str>,
     )?;
     let secondary_item = CheckMenuItem::with_id(
@@ -526,6 +776,7 @@ pub fn setup_primary_tray(app: &AppHandle, secondary_enabled: bool) -> tauri::Re
         app,
         &[
             &toggle_item,
+            &bubble_item,
             &secondary_item,
             &top_separator,
             &autostart_item,
@@ -539,6 +790,9 @@ pub fn setup_primary_tray(app: &AppHandle, secondary_enabled: bool) -> tauri::Re
 
     if let Some(state) = app.try_state::<AppState>() {
         state.set_secondary_menu_toggle(secondary_item.clone());
+        state
+            .profile(ProfileId::Primary)
+            .set_bubble_menu_toggle(Some(bubble_item.clone()));
     }
 
     let initial_icon = Image::from_bytes(select_tray_icon_bytes(
@@ -546,6 +800,7 @@ pub fn setup_primary_tray(app: &AppHandle, secondary_enabled: bool) -> tauri::Re
         initial_theme,
         false,
     ))?;
+    let bubble_handle = bubble_item.clone();
     let secondary_handle = secondary_item.clone();
     let autostart_handle = autostart_item.clone();
     let safe_mode_handle = safe_mode_item.clone();
@@ -557,6 +812,13 @@ pub fn setup_primary_tray(app: &AppHandle, secondary_enabled: bool) -> tauri::Re
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             MENU_PRIMARY_TOGGLE_VISIBILITY => toggle_profile_visibility(app, ProfileId::Primary),
+            MENU_PRIMARY_TOGGLE_BUBBLE => {
+                let desired = bubble_handle.is_checked().unwrap_or_else(|_| {
+                    app.try_state::<AppState>()
+                        .is_none_or(|state| !state.bubbles().is_running(ProfileId::Primary))
+                });
+                crate::set_bubble_enabled(app, ProfileId::Primary, desired);
+            }
             MENU_PRIMARY_TOGGLE_SECONDARY => {
                 let desired = secondary_handle.is_checked().unwrap_or_else(|_| {
                     app.try_state::<AppState>()
@@ -584,12 +846,13 @@ pub fn setup_primary_tray(app: &AppHandle, secondary_enabled: bool) -> tauri::Re
             MENU_PRIMARY_CHECK_UPDATES => crate::updater::check_for_updates_manual(app),
             MENU_PRIMARY_QUIT => {
                 cancel_all_low_memory_timers(app);
+                destroy_all_bubbles(app);
                 if app
                     .try_state::<AppState>()
-                    .is_some_and(|state| state.any_pending_state_restore())
+                    .is_some_and(|state| state.any_protected_window_geometry())
                 {
-                    // Skip `RunEvent::Exit` so `tauri-plugin-window-state` does not overwrite a
-                    // saved `maximized: true` state when quitting before ever showing a window.
+                    // Skip `RunEvent::Exit` so `tauri-plugin-window-state` never overwrites
+                    // saved normal desktop geometry with compact popover or un-restored bounds.
                     remove_all_trays(app);
                     app.cleanup_before_exit();
                     std::process::exit(0);
@@ -624,9 +887,13 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     let current_theme = platform_win::detect_taskbar_theme();
-    let unread_count = app.try_state::<AppState>().map_or(0, |state| {
-        state.profile(ProfileId::Secondary).unread_count()
-    });
+    let (unread_count, secondary_bubble_enabled) =
+        app.try_state::<AppState>().map_or((0, false), |state| {
+            (
+                state.profile(ProfileId::Secondary).unread_count(),
+                state.config_snapshot().bubble_enabled(ProfileId::Secondary),
+            )
+        });
     let has_unread = unread_count > 0;
 
     let toggle_item = MenuItem::with_id(
@@ -634,6 +901,14 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
         MENU_SECONDARY_TOGGLE_VISIBILITY,
         "Show / Hide Account 2",
         true,
+        None::<&str>,
+    )?;
+    let bubble_item = CheckMenuItem::with_id(
+        app,
+        MENU_SECONDARY_TOGGLE_BUBBLE,
+        "Floating Bubble",
+        true,
+        secondary_bubble_enabled,
         None::<&str>,
     )?;
     let reload_item = MenuItem::with_id(
@@ -654,23 +929,43 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let menu = Menu::with_items(
         app,
-        &[&toggle_item, &reload_item, &separator, &disable_item],
+        &[
+            &toggle_item,
+            &bubble_item,
+            &reload_item,
+            &separator,
+            &disable_item,
+        ],
     )?;
+
+    if let Some(state) = app.try_state::<AppState>() {
+        state
+            .profile(ProfileId::Secondary)
+            .set_bubble_menu_toggle(Some(bubble_item.clone()));
+    }
 
     let initial_icon = Image::from_bytes(select_tray_icon_bytes(
         ProfileId::Secondary,
         current_theme,
         has_unread,
     ))?;
+    let bubble_handle = bubble_item.clone();
 
     TrayIconBuilder::with_id(SECONDARY_TRAY_ID)
         .icon(initial_icon)
         .tooltip(ProfileId::Secondary.format_tray_tooltip(unread_count))
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
+        .on_menu_event(move |app, event| match event.id.as_ref() {
             MENU_SECONDARY_TOGGLE_VISIBILITY => {
                 toggle_profile_visibility(app, ProfileId::Secondary)
+            }
+            MENU_SECONDARY_TOGGLE_BUBBLE => {
+                let desired = bubble_handle.is_checked().unwrap_or_else(|_| {
+                    app.try_state::<AppState>()
+                        .is_none_or(|state| !state.bubbles().is_running(ProfileId::Secondary))
+                });
+                crate::set_bubble_enabled(app, ProfileId::Secondary, desired);
             }
             MENU_SECONDARY_RELOAD_MESSAGES => reload_messages(app, ProfileId::Secondary),
             MENU_SECONDARY_DISABLE => crate::set_secondary_enabled(app, false),
@@ -693,7 +988,19 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
 
 /// Removes the Secondary tray icon if currently present.
 pub fn remove_secondary_tray(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state
+            .profile(ProfileId::Secondary)
+            .set_bubble_menu_toggle(None);
+    }
     let _ = app.remove_tray_by_id(SECONDARY_TRAY_ID);
+}
+
+/// Cleanly destroys all active native Win32 floating bubble windows and joins their threads.
+pub fn destroy_all_bubbles(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.bubbles().destroy_all();
+    }
 }
 
 /// Removes all profile tray icons cleanly prior to process exit or installer handoff.
@@ -718,11 +1025,12 @@ fn handle_autostart_toggle(_app: &AppHandle, item: &CheckMenuItem<tauri::Wry>) {
     }
 }
 
-/// Saves window size/position/maximized state unless any profile started minimized and has never
-/// been shown (preventing un-restored hidden geometry from overwriting saved maximized state).
+/// Saves window size/position/maximized state unless any profile has deferred `--minimized`
+/// restoration or active/un-restored compact popover geometry (preventing compact `420x620`
+/// coordinates or un-restored hidden geometry from overwriting saved normal desktop bounds).
 pub fn save_window_state_safely(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>()
-        && state.any_pending_state_restore()
+        && state.any_protected_window_geometry()
     {
         return;
     }
@@ -732,9 +1040,11 @@ pub fn save_window_state_safely(app: &AppHandle) {
     }
 }
 
-/// Cancels all pending low-memory timers and persists window geometry before updater exit.
+/// Cancels all pending low-memory timers, destroys floating bubbles, and persists normal window
+/// geometry (when not protected by compact popover state) before updater exit.
 pub fn prepare_for_update_install(app: &AppHandle) {
     cancel_all_low_memory_timers(app);
+    destroy_all_bubbles(app);
     save_window_state_safely(app);
 }
 
@@ -806,7 +1116,394 @@ pub fn schedule_low_memory_mode(app: &AppHandle, profile: ProfileId) {
     }
 }
 
-/// Restores `MemoryUsageTargetLevel::NORMAL`, shows, unminimizes (if needed), and focuses `profile`.
+fn read_saved_normal_snapshot_from_disk(
+    app: &AppHandle,
+    profile: ProfileId,
+) -> Option<NormalWindowSnapshot> {
+    let app_dir = app.path().app_config_dir().ok()?;
+    let state_path = app_dir.join(app.filename());
+    let raw = std::fs::read_to_string(state_path).ok()?;
+    bubble::parse_window_state_snapshot(&raw, profile.window_label())
+}
+
+/// Default fallback normal desktop bounds used only if neither live geometry, cached normal
+/// bounds, nor `.window-state.json` are available.
+const DEFAULT_NORMAL_SNAPSHOT: NormalWindowSnapshot = NormalWindowSnapshot {
+    x: 120,
+    y: 80,
+    width: 1200,
+    height: 820,
+    maximized: false,
+};
+
+/// Resolves the best [`NormalWindowSnapshot`] before entering Compact Popover Mode.
+///
+/// Guards against capturing Windows iconic coordinates (`-32000, -32000`) or `0x0` sizes when
+/// the normal window is minimized, as well as maximized bounds or deferred `--minimized` startup.
+fn resolve_normal_window_snapshot<F>(
+    pending_state_restore: bool,
+    is_minimized: bool,
+    is_maximized: bool,
+    last_normal_bounds: Option<(i32, i32, u32, u32)>,
+    live_bounds: Option<(i32, i32, u32, u32)>,
+    mut read_disk_snapshot: F,
+) -> NormalWindowSnapshot
+where
+    F: FnMut() -> Option<NormalWindowSnapshot>,
+{
+    // 1. If `--minimized` startup deferred MAXIMIZED restore, read the true saved normal state
+    //    straight from `.window-state.json` before resizing to Compact Popover dimensions.
+    if pending_state_restore && let Some(disk_snap) = read_disk_snapshot() {
+        return disk_snap;
+    }
+
+    // 2. If the window is currently minimized (Windows iconic state reports `-32000, -32000` and
+    //    `0x0`), NEVER read live bounds. Prefer cached normal bounds, then `.window-state.json`,
+    //    then safe defaults.
+    if is_minimized {
+        if let Some((x, y, width, height)) = last_normal_bounds {
+            return NormalWindowSnapshot {
+                x,
+                y,
+                width: width.max(420),
+                height: height.max(560),
+                maximized: is_maximized,
+            };
+        }
+        if let Some(mut disk_snap) = read_disk_snapshot() {
+            disk_snap.maximized = disk_snap.maximized || is_maximized;
+            return disk_snap;
+        }
+        return NormalWindowSnapshot {
+            maximized: is_maximized,
+            ..DEFAULT_NORMAL_SNAPSHOT
+        };
+    }
+
+    // 3. If maximized, prefer cached unmaximized normal bounds, then `.window-state.json`.
+    if is_maximized {
+        if let Some((x, y, width, height)) = last_normal_bounds {
+            return NormalWindowSnapshot {
+                x,
+                y,
+                width: width.max(420),
+                height: height.max(560),
+                maximized: true,
+            };
+        }
+        if let Some(mut disk_snap) = read_disk_snapshot() {
+            disk_snap.maximized = true;
+            return disk_snap;
+        }
+    }
+
+    // 4. Normal unminimized, unmaximized window: use live bounds if non-zero.
+    if let Some((x, y, width, height)) = live_bounds
+        && width > 0
+        && height > 0
+    {
+        return NormalWindowSnapshot {
+            x,
+            y,
+            width: width.max(420),
+            height: height.max(560),
+            maximized: is_maximized,
+        };
+    }
+
+    if let Some((x, y, width, height)) = last_normal_bounds {
+        return NormalWindowSnapshot {
+            x,
+            y,
+            width: width.max(420),
+            height: height.max(560),
+            maximized: is_maximized,
+        };
+    }
+
+    read_disk_snapshot().unwrap_or(NormalWindowSnapshot {
+        maximized: is_maximized,
+        ..DEFAULT_NORMAL_SNAPSHOT
+    })
+}
+
+fn capture_normal_window_snapshot(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    state: &AppState,
+    profile: ProfileId,
+) -> NormalWindowSnapshot {
+    let prof_state = state.profile(profile);
+    let pending_state_restore = prof_state.pending_state_restore.load(Ordering::Acquire);
+    let is_minimized = window.is_minimized().unwrap_or(false);
+    let is_maximized = window.is_maximized().unwrap_or(false);
+    let last_normal_bounds = prof_state.last_normal_bounds();
+
+    // Never query `outer_position()` / `inner_size()` while minimized (Windows reports
+    // `(-32000, -32000)` and `0x0`, which would corrupt the saved normal snapshot).
+    let live_bounds = if is_minimized {
+        None
+    } else {
+        match (window.outer_position(), window.inner_size()) {
+            (Ok(pos), Ok(size)) => Some((pos.x, pos.y, size.width, size.height)),
+            _ => None,
+        }
+    };
+
+    resolve_normal_window_snapshot(
+        pending_state_restore,
+        is_minimized,
+        is_maximized,
+        last_normal_bounds,
+        live_bounds,
+        || read_saved_normal_snapshot_from_disk(app, profile),
+    )
+}
+
+/// Restores `profile`'s saved normal desktop bounds while keeping its window hidden BEFORE
+/// `window.destroy()` (e.g., when disabling `Second Account` while in Compact Popover Mode) so
+/// `tauri-plugin-window-state`'s in-memory cache never retains `420x620` across teardown.
+///
+/// If the window cannot be restored (e.g., already gone or resize failed), activates a persistent
+/// unrestored-popover guard across `reset_runtime()` so `.window-state.json` stays protected.
+pub fn restore_hidden_normal_geometry_before_destroy(
+    app: &AppHandle,
+    profile: ProfileId,
+) -> Option<NormalWindowSnapshot> {
+    let state = app.try_state::<AppState>()?;
+    let prof = state.profile(profile);
+    let snapshot = prof.prepare_hidden_normal_restore()?;
+
+    let Some(window) = app.get_webview_window(profile.window_label()) else {
+        prof.mark_unrestored_popover_cache_guard();
+        return None;
+    };
+
+    if let Err(err) = window.set_always_on_top(false) {
+        eprintln!("DuskBox: failed to release always_on_top before destroy ({profile:?}): {err}");
+    }
+    if let Err(err) = window.hide() {
+        eprintln!("DuskBox: failed to hide window before destroy ({profile:?}): {err}");
+    }
+    // `tauri-plugin-window-state` ignores Moved/Resized events while minimized or maximized, so
+    // clear iconic/maximized flags while keeping the window hidden before applying normal bounds.
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+        let _ = window.hide();
+    }
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+        let _ = window.hide();
+    }
+
+    let pos_ok = window
+        .set_position(PhysicalPosition::new(snapshot.x, snapshot.y))
+        .is_ok();
+    let size_ok = window
+        .set_size(PhysicalSize::new(snapshot.width, snapshot.height))
+        .is_ok();
+    let _ = window.hide();
+
+    if pos_ok && size_ok {
+        prof.clear_unrestored_popover_cache_guard();
+        Some(snapshot)
+    } else {
+        prof.mark_unrestored_popover_cache_guard();
+        None
+    }
+}
+
+/// Selects the target monitor's effective DPI, preferring the queried monitor DPI over the
+/// bubble's cached DPI when valid.
+#[must_use]
+const fn resolve_target_monitor_dpi(mon_dpi: u32, bubble_dpi: u32) -> u32 {
+    if mon_dpi >= bubble::MIN_DPI {
+        bubble::normalize_dpi(mon_dpi)
+    } else {
+        bubble::normalize_dpi(bubble_dpi)
+    }
+}
+
+/// Computes the Compact Popover physical inner dimensions for `effective_dpi`.
+#[must_use]
+const fn popover_physical_inner_size(effective_dpi: u32) -> ScreenSize {
+    ScreenSize::new(
+        bubble::scale_logical(POPOVER_LOGICAL_WIDTH, effective_dpi),
+        bubble::scale_logical(POPOVER_LOGICAL_HEIGHT, effective_dpi),
+    )
+}
+
+/// Resolves the physical outer footprint of the compact popover on the target monitor, clamping
+/// against `target_inner` so stale pre-DPI-change outer dimensions can never under-estimate size.
+#[must_use]
+fn resolve_popover_outer_size(
+    observed_outer: Option<(u32, u32)>,
+    target_inner: ScreenSize,
+) -> ScreenSize {
+    match observed_outer {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let width = i32::try_from(w)
+                .unwrap_or(target_inner.width)
+                .max(target_inner.width);
+            let height = i32::try_from(h)
+                .unwrap_or(target_inner.height)
+                .max(target_inner.height);
+            ScreenSize::new(width, height)
+        }
+        _ => target_inner,
+    }
+}
+
+/// Handles a left-click (< 6 logical px drag) on `profile`'s floating bubble.
+///
+/// - If `profile`'s compact popover is already open and visible, hides it to tray and releases
+///   `always_on_top(false)`.
+/// - Otherwise snapshots normal desktop geometry, opens `profile`'s existing DuskBox window in
+///   Compact Popover Mode (`420x620` logical px scaled to the target monitor's DPI,
+///   `always_on_top(true)`), anchored cleanly next to the bubble inside the active monitor work area.
+pub fn handle_bubble_left_click(
+    app: &AppHandle,
+    profile: ProfileId,
+    bubble_pos: ScreenPoint,
+    bubble_size: i32,
+    dpi: u32,
+) {
+    let Some(window) = app.get_webview_window(profile.window_label()) else {
+        return;
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    let is_visible = window.is_visible().unwrap_or(false);
+    let is_minimized = window.is_minimized().unwrap_or(false);
+    let in_popover = state.profile(profile).is_compact_popover();
+
+    if is_visible && !is_minimized && in_popover {
+        hide_profile_to_tray(app, profile);
+        return;
+    }
+
+    refresh_tray_theme(app);
+    cancel_low_memory_timer(app, profile);
+    platform_win::set_memory_usage_target(&window, MemoryTarget::Normal);
+
+    // Protect normal desktop geometry BEFORE resizing to Compact Popover dimensions.
+    if !state.profile(profile).blocks_window_state_save() {
+        save_window_state_safely(app);
+        let snapshot = capture_normal_window_snapshot(app, &window, &state, profile);
+        let _ = state.profile(profile).begin_compact_popover(snapshot);
+    } else {
+        let _ = state
+            .profile(profile)
+            .begin_compact_popover(DEFAULT_NORMAL_SNAPSHOT);
+    }
+
+    if is_minimized && let Err(err) = window.unminimize() {
+        eprintln!("DuskBox: failed to unminimize window for popover ({profile:?}): {err}");
+    }
+    if window.is_maximized().unwrap_or(false)
+        && let Err(err) = window.unmaximize()
+    {
+        eprintln!("DuskBox: failed to unmaximize window for popover ({profile:?}): {err}");
+    }
+
+    // Resolve the target monitor's work area and effective DPI FIRST so mixed-DPI moves (e.g.
+    // hidden 100% window -> bubble on 125%/150% monitor) size and anchor accurately.
+    let bubble_center = ScreenPoint::new(
+        bubble_pos.x.saturating_add(bubble_size / 2),
+        bubble_pos.y.saturating_add(bubble_size / 2),
+    );
+    let (work_area, mon_dpi) =
+        crate::bubble_win::monitor_work_area_and_dpi_for_point(bubble_center);
+    let effective_dpi = resolve_target_monitor_dpi(mon_dpi, dpi);
+    let target_inner = popover_physical_inner_size(effective_dpi);
+
+    // Pass 1: Move onto the target monitor first so Windows switches the window's DPI context,
+    // then apply the exact DPI-scaled physical inner size for `effective_dpi`.
+    let initial_anchor = bubble::compute_popover_position(
+        bubble_pos,
+        bubble_size,
+        target_inner,
+        work_area,
+        effective_dpi,
+    );
+    if let Err(err) = window.set_position(PhysicalPosition::new(initial_anchor.x, initial_anchor.y))
+    {
+        eprintln!("DuskBox: failed to move compact popover to target monitor ({profile:?}): {err}");
+    }
+    if let Err(err) = window.set_size(PhysicalSize::new(
+        target_inner.width as u32,
+        target_inner.height as u32,
+    )) {
+        eprintln!("DuskBox: failed to size compact popover ({profile:?}): {err}");
+    }
+
+    // Pass 2: Read the actual post-DPI outer bounds (including target-DPI non-client chrome) and
+    // re-anchor cleanly so the popover never overlaps the bubble or clips off-screen.
+    let observed_outer = window.outer_size().ok().map(|s| (s.width, s.height));
+    let outer_size = resolve_popover_outer_size(observed_outer, target_inner);
+    let final_anchor = bubble::compute_popover_position(
+        bubble_pos,
+        bubble_size,
+        outer_size,
+        work_area,
+        effective_dpi,
+    );
+    if final_anchor != initial_anchor
+        && let Err(err) = window.set_position(PhysicalPosition::new(final_anchor.x, final_anchor.y))
+    {
+        eprintln!("DuskBox: failed to anchor compact popover ({profile:?}): {err}");
+    }
+
+    if let Err(err) = window.set_always_on_top(true) {
+        eprintln!("DuskBox: failed to set always_on_top for popover ({profile:?}): {err}");
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        state.profile(profile).set_popover_hwnd(hwnd.0 as isize);
+    }
+
+    if let Err(err) = window.show() {
+        eprintln!("DuskBox: failed to show compact popover ({profile:?}): {err}");
+    }
+
+    // Re-anchor once if revealing a previously hidden window triggered a deferred `WM_DPICHANGED`.
+    let post_show_outer = window.outer_size().ok().map(|s| (s.width, s.height));
+    if post_show_outer != observed_outer {
+        let _ = window.set_size(PhysicalSize::new(
+            target_inner.width as u32,
+            target_inner.height as u32,
+        ));
+        let refreshed_outer = resolve_popover_outer_size(
+            window.outer_size().ok().map(|s| (s.width, s.height)),
+            target_inner,
+        );
+        let refreshed_anchor = bubble::compute_popover_position(
+            bubble_pos,
+            bubble_size,
+            refreshed_outer,
+            work_area,
+            effective_dpi,
+        );
+        let _ = window.set_position(PhysicalPosition::new(
+            refreshed_anchor.x,
+            refreshed_anchor.y,
+        ));
+    }
+
+    if let Err(err) = window.set_focus() {
+        eprintln!("DuskBox: failed to focus compact popover ({profile:?}): {err}");
+    }
+
+    // Keep the bubble visible and topmost alongside the open compact popover.
+    state.bubbles().reassert_topmost(profile);
+}
+
+/// Restores `MemoryUsageTargetLevel::NORMAL`, exits Compact Popover Mode (releasing
+/// `always_on_top(false)` and restoring normal desktop geometry if snapshotted), shows,
+/// unminimizes (if needed), and focuses `profile`.
 pub fn show_and_focus_profile(app: &AppHandle, profile: ProfileId) {
     refresh_tray_theme(app);
     cancel_low_memory_timer(app, profile);
@@ -818,14 +1515,70 @@ pub fn show_and_focus_profile(app: &AppHandle, profile: ProfileId) {
     // Always restore NORMAL memory usage target immediately BEFORE showing & focusing.
     platform_win::set_memory_usage_target(&window, MemoryTarget::Normal);
 
+    let saved_normal = if let Some(state) = app.try_state::<AppState>() {
+        state.profile(profile).set_popover_hwnd(0);
+        state.profile(profile).enter_normal_mode()
+    } else {
+        None
+    };
+
+    if let Err(err) = window.set_always_on_top(false) {
+        eprintln!("DuskBox: failed to release always_on_top ({profile:?}): {err}");
+    }
+
+    if let Some(snapshot) = saved_normal {
+        if let Some(state) = app.try_state::<AppState>() {
+            let prof = state.profile(profile);
+            prof.pending_state_restore.store(false, Ordering::Release);
+            prof.clear_unrestored_popover_cache_guard();
+            prof.record_normal_bounds(snapshot.x, snapshot.y, snapshot.width, snapshot.height);
+        }
+
+        if window.is_minimized().unwrap_or(false)
+            && let Err(err) = window.unminimize()
+        {
+            eprintln!("DuskBox: failed to unminimize window ({profile:?}): {err}");
+        }
+        if !snapshot.maximized
+            && window.is_maximized().unwrap_or(false)
+            && let Err(err) = window.unmaximize()
+        {
+            eprintln!("DuskBox: failed to unmaximize window ({profile:?}): {err}");
+        }
+
+        if let Err(err) = window.set_position(PhysicalPosition::new(snapshot.x, snapshot.y)) {
+            eprintln!("DuskBox: failed to restore normal position ({profile:?}): {err}");
+        }
+        if let Err(err) = window.set_size(PhysicalSize::new(snapshot.width, snapshot.height)) {
+            eprintln!("DuskBox: failed to restore normal size ({profile:?}): {err}");
+        }
+        if let Err(err) = window.show() {
+            eprintln!("DuskBox: failed to show window ({profile:?}): {err}");
+        }
+        if snapshot.maximized
+            && let Err(err) = window.maximize()
+        {
+            eprintln!("DuskBox: failed to restore maximized state ({profile:?}): {err}");
+        }
+        if let Err(err) = window.set_focus() {
+            eprintln!("DuskBox: failed to focus window ({profile:?}): {err}");
+        }
+        return;
+    }
+
     if let Some(state) = app.try_state::<AppState>()
         && state
             .profile(profile)
             .pending_state_restore
             .swap(false, Ordering::AcqRel)
-        && let Err(err) = window.restore_state(window_state_flags())
     {
-        eprintln!("DuskBox: failed to restore deferred window state ({profile:?}): {err}");
+        if let Err(err) = window.restore_state(window_state_flags()) {
+            eprintln!("DuskBox: failed to restore deferred window state ({profile:?}): {err}");
+        } else {
+            state
+                .profile(profile)
+                .clear_unrestored_popover_cache_guard();
+        }
     }
 
     if window.is_minimized().unwrap_or(false)
@@ -841,21 +1594,40 @@ pub fn show_and_focus_profile(app: &AppHandle, profile: ProfileId) {
     }
 }
 
-/// Saves window state, hides `profile`'s window to the tray, and starts its 60s low-memory timer.
+/// Saves normal window state (never compact popover bounds), hides `profile`'s window to the tray,
+/// releases `always_on_top(false)` if exiting Compact Popover Mode, and starts its 60s low-memory timer.
 pub fn hide_profile_to_tray(app: &AppHandle, profile: ProfileId) {
-    save_window_state_safely(app);
+    let was_popover = if let Some(state) = app.try_state::<AppState>() {
+        state.profile(profile).set_popover_hwnd(0);
+        state.profile(profile).exit_popover_to_tray()
+    } else {
+        false
+    };
 
-    if let Some(window) = app.get_webview_window(profile.window_label())
-        && let Err(err) = window.hide()
-    {
-        eprintln!("DuskBox: failed to hide window ({profile:?}): {err}");
+    if !was_popover {
+        save_window_state_safely(app);
+    }
+
+    if let Some(window) = app.get_webview_window(profile.window_label()) {
+        if was_popover && let Err(err) = window.set_always_on_top(false) {
+            eprintln!(
+                "DuskBox: failed to release always_on_top on popover hide ({profile:?}): {err}"
+            );
+        }
+        if let Err(err) = window.hide() {
+            eprintln!("DuskBox: failed to hide window ({profile:?}): {err}");
+        }
     }
 
     refresh_tray_theme(app);
     schedule_low_memory_mode(app, profile);
 }
 
-/// Toggles `profile`'s window visibility (hide to tray if visible, restore + focus if hidden).
+/// Toggles `profile`'s window visibility.
+///
+/// If hidden, minimized, or currently open in Compact Popover Mode, opens the profile in full
+/// Normal desktop mode (exiting Compact Popover Mode, releasing `always_on_top(false)`, and
+/// restoring normal desktop geometry). If already visible in Normal mode, hides to tray.
 pub fn toggle_profile_visibility(app: &AppHandle, profile: ProfileId) {
     let Some(window) = app.get_webview_window(profile.window_label()) else {
         return;
@@ -863,8 +1635,11 @@ pub fn toggle_profile_visibility(app: &AppHandle, profile: ProfileId) {
 
     let is_visible = window.is_visible().unwrap_or(false);
     let is_minimized = window.is_minimized().unwrap_or(false);
+    let in_popover = app
+        .try_state::<AppState>()
+        .is_some_and(|state| state.profile(profile).is_compact_popover());
 
-    if is_visible && !is_minimized {
+    if is_visible && !is_minimized && !in_popover {
         hide_profile_to_tray(app, profile);
     } else {
         show_and_focus_profile(app, profile);
@@ -938,8 +1713,8 @@ pub fn refresh_tray_theme(app: &AppHandle) {
     }
 }
 
-/// Updates `profile`'s unread count, tray icon, and hover tooltip derived strictly from
-/// that window's `document.title` (zero DOM scraping).
+/// Updates `profile`'s unread count, tray icon, hover tooltip, and live floating bubble badge
+/// derived strictly from that window's `document.title` (zero DOM scraping).
 pub fn set_unread_count(app: &AppHandle, profile: ProfileId, unread_count: u32) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -949,6 +1724,15 @@ pub fn set_unread_count(app: &AppHandle, profile: ProfileId, unread_count: u32) 
     let Some(transition) = state.transition_unread(profile, current_theme, unread_count) else {
         return;
     };
+
+    if transition.tooltip_changed {
+        state
+            .profile(profile)
+            .bubble_bridge
+            .unread_count
+            .store(transition.unread_count, Ordering::Release);
+        state.bubbles().notify_unread_changed(profile);
+    }
 
     if transition.theme_changed {
         for p in ProfileId::ALL {
@@ -1555,6 +2339,131 @@ mod tests {
     }
 
     #[test]
+    fn popover_geometry_protection_blocks_window_state_save_until_normal_mode_restored() {
+        let state = AppState::from_config(AppConfig {
+            secondary_enabled: true,
+            bubble_snap_to_edge: true,
+            ..AppConfig::default()
+        });
+        assert!(!state.any_protected_window_geometry());
+
+        let primary_normal = NormalWindowSnapshot {
+            x: 100,
+            y: 60,
+            width: 1200,
+            height: 820,
+            maximized: true,
+        };
+        let secondary_normal = NormalWindowSnapshot {
+            x: 320,
+            y: 120,
+            width: 1100,
+            height: 760,
+            maximized: false,
+        };
+
+        // Entering Compact Popover Mode on Primary immediately guards window-state persistence.
+        assert!(
+            state
+                .profile(ProfileId::Primary)
+                .begin_compact_popover(primary_normal)
+        );
+        assert!(state.profile(ProfileId::Primary).is_compact_popover());
+        assert!(!state.profile(ProfileId::Secondary).is_compact_popover());
+        assert!(state.any_protected_window_geometry());
+
+        // Hiding Primary's popover to tray exits active popover mode while keeping the guard active
+        // so quitting DuskBox cannot overwrite saved normal geometry with 420x620 popover bounds.
+        assert!(state.profile(ProfileId::Primary).exit_popover_to_tray());
+        assert!(!state.profile(ProfileId::Primary).is_compact_popover());
+        assert!(state.profile(ProfileId::Primary).blocks_window_state_save());
+        assert!(state.any_protected_window_geometry());
+
+        // Secondary independently enters Compact Popover Mode.
+        assert!(
+            state
+                .profile(ProfileId::Secondary)
+                .begin_compact_popover(secondary_normal)
+        );
+        assert!(state.profile(ProfileId::Secondary).is_compact_popover());
+
+        // Opening Primary from tray restores Primary's normal snapshot, but Secondary still guards saves.
+        assert_eq!(
+            state.profile(ProfileId::Primary).enter_normal_mode(),
+            Some(primary_normal)
+        );
+        assert!(!state.profile(ProfileId::Primary).blocks_window_state_save());
+        assert!(state.any_protected_window_geometry());
+
+        // Disabling Secondary resets its runtime state and immediately unblocks saves.
+        state.profile(ProfileId::Secondary).reset_runtime();
+        assert!(!state.profile(ProfileId::Secondary).is_compact_popover());
+        assert!(
+            !state
+                .profile(ProfileId::Secondary)
+                .blocks_window_state_save()
+        );
+        assert!(!state.any_protected_window_geometry());
+    }
+
+    #[test]
+    fn bubble_bridge_syncs_per_profile_unread_counts_and_snap_preference() {
+        let state = AppState::from_config(AppConfig {
+            secondary_enabled: true,
+            bubble_snap_to_edge: false,
+            ..AppConfig::default()
+        });
+
+        for profile in ProfileId::ALL {
+            assert!(
+                !state
+                    .profile(profile)
+                    .bubble_bridge()
+                    .snap_to_edge
+                    .load(Ordering::Acquire)
+            );
+            assert_eq!(
+                state
+                    .profile(profile)
+                    .bubble_bridge()
+                    .unread_count
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+
+        let _ = state.transition_unread(ProfileId::Primary, TaskbarTheme::Dark, 7);
+        let _ = state.transition_unread(ProfileId::Secondary, TaskbarTheme::Dark, 105);
+        assert_eq!(
+            state
+                .profile(ProfileId::Primary)
+                .bubble_bridge()
+                .unread_count
+                .load(Ordering::Acquire),
+            7
+        );
+        assert_eq!(
+            state
+                .profile(ProfileId::Secondary)
+                .bubble_bridge()
+                .unread_count
+                .load(Ordering::Acquire),
+            105
+        );
+
+        state.sync_snap_to_edge_bridges(true);
+        for profile in ProfileId::ALL {
+            assert!(
+                state
+                    .profile(profile)
+                    .bubble_bridge()
+                    .snap_to_edge
+                    .load(Ordering::Acquire)
+            );
+        }
+    }
+
+    #[test]
     fn secondary_lifecycle_coalesces_queued_toggles_before_worker_drains() {
         let coordinator = SecondaryLifecycleCoordinator::default();
 
@@ -1720,5 +2629,350 @@ mod tests {
         let mut recovered = Vec::new();
         coordinator.run_worker(|desired| recovered.push(desired));
         assert_eq!(recovered, vec![false]);
+    }
+
+    #[test]
+    fn secondary_reset_runtime_clears_popover_and_bridge_while_preserving_snap_and_primary() {
+        let state = AppState::from_config(AppConfig {
+            secondary_enabled: true,
+            bubble_snap_to_edge: false,
+            ..AppConfig::default()
+        });
+
+        let primary_snap = NormalWindowSnapshot {
+            x: 120,
+            y: 80,
+            width: 1280,
+            height: 840,
+            maximized: true,
+        };
+        let secondary_snap = NormalWindowSnapshot {
+            x: 360,
+            y: 140,
+            width: 1120,
+            height: 760,
+            maximized: false,
+        };
+
+        for (profile, snap, hwnd, unread) in [
+            (ProfileId::Primary, primary_snap, 0x1001_isize, 4_u32),
+            (ProfileId::Secondary, secondary_snap, 0x2002_isize, 9_u32),
+        ] {
+            let prof = state.profile(profile);
+            prof.record_normal_bounds(snap.x, snap.y, snap.width, snap.height);
+            assert!(prof.begin_compact_popover(snap));
+            prof.set_popover_hwnd(hwnd);
+            let _ = state.transition_unread(profile, TaskbarTheme::Dark, unread);
+        }
+
+        // Disabling Account 2 resets Secondary transient runtime state while keeping snap_to_edge.
+        state.profile(ProfileId::Secondary).reset_runtime();
+
+        let sec = state.profile(ProfileId::Secondary);
+        assert_eq!(sec.unread_count(), 0);
+        assert_eq!(sec.bubble_bridge().unread_count.load(Ordering::Acquire), 0);
+        assert_eq!(sec.bubble_bridge().popover_hwnd.load(Ordering::Acquire), 0);
+        assert!(
+            !sec.bubble_bridge().snap_to_edge.load(Ordering::Acquire),
+            "reset_runtime must preserve synced snap_to_edge preference"
+        );
+        assert!(!sec.is_compact_popover());
+        assert!(!sec.blocks_window_state_save());
+        assert_eq!(sec.last_normal_bounds(), None);
+
+        // Primary runtime state and active popover must remain completely untouched.
+        let pri = state.profile(ProfileId::Primary);
+        assert_eq!(pri.unread_count(), 4);
+        assert_eq!(pri.bubble_bridge().unread_count.load(Ordering::Acquire), 4);
+        assert_eq!(
+            pri.bubble_bridge().popover_hwnd.load(Ordering::Acquire),
+            0x1001
+        );
+        assert!(pri.is_compact_popover());
+        assert!(pri.blocks_window_state_save());
+        assert_eq!(pri.last_normal_bounds(), Some((120, 80, 1280, 840)));
+        assert!(state.any_protected_window_geometry());
+    }
+
+    #[test]
+    fn compact_popover_repeated_open_close_cycles_never_clobber_maximized_normal_snapshot() {
+        let state = AppState::default();
+        let desktop_maximized = NormalWindowSnapshot {
+            x: 150,
+            y: 75,
+            width: 1360,
+            height: 860,
+            maximized: true,
+        };
+        let compact_bounds = NormalWindowSnapshot {
+            x: 1410,
+            y: 210,
+            width: 420,
+            height: 620,
+            maximized: false,
+        };
+
+        let primary = state.profile(ProfileId::Primary);
+        assert!(primary.begin_compact_popover(desktop_maximized));
+
+        // Repeat Close/Minimize -> Re-open Popover cycles 3 times.
+        for _ in 0..3 {
+            assert!(primary.exit_popover_to_tray());
+            assert!(!primary.is_compact_popover());
+            assert!(
+                state.any_protected_window_geometry(),
+                "quitting while popover is hidden must still protect saved normal geometry"
+            );
+            assert!(primary.begin_compact_popover(compact_bounds));
+            assert!(primary.is_compact_popover());
+            assert!(state.any_protected_window_geometry());
+        }
+
+        // Restoring via tray / Show-Hide / single-instance must return the original maximized bounds.
+        assert_eq!(primary.enter_normal_mode(), Some(desktop_maximized));
+        assert!(!primary.is_compact_popover());
+        assert!(!primary.blocks_window_state_save());
+        assert!(!state.any_protected_window_geometry());
+    }
+
+    #[test]
+    fn popover_exit_paths_release_always_on_top_and_unread_never_scrapes_dom_or_mutates_titles() {
+        let prod_tray = include_str!("tray.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let prod_lib = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let prod_bubble = include_str!("bubble.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let prod_bubble_win = include_str!("bubble_win.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let init_js = include_str!("../assets/init.js");
+
+        // Both normal-mode restore and hide-to-tray must release always_on_top(false).
+        let show_start = prod_tray
+            .find("pub fn show_and_focus_profile(")
+            .unwrap_or_else(|| panic!("show_and_focus_profile must exist"));
+        let hide_start = prod_tray
+            .find("pub fn hide_profile_to_tray(")
+            .unwrap_or_else(|| panic!("hide_profile_to_tray must exist"));
+        let toggle_start = prod_tray
+            .find("pub fn toggle_profile_visibility(")
+            .unwrap_or_else(|| panic!("toggle_profile_visibility must exist"));
+
+        assert!(
+            prod_tray[show_start..hide_start].contains("window.set_always_on_top(false)"),
+            "show_and_focus_profile must always release always_on_top(false)"
+        );
+        assert!(
+            prod_tray[hide_start..toggle_start].contains("window.set_always_on_top(false)"),
+            "hide_profile_to_tray must release always_on_top(false) when closing/minimizing a popover"
+        );
+
+        // Quit path must destroy bubbles and guard against overwriting normal window-state.
+        let quit_start = prod_tray
+            .find("MENU_PRIMARY_QUIT =>")
+            .unwrap_or_else(|| panic!("MENU_PRIMARY_QUIT handler must exist"));
+        let quit_end = prod_tray[quit_start..]
+            .find("app.exit(0);")
+            .map_or(prod_tray.len(), |off| quit_start + off + 12);
+        let quit_block = &prod_tray[quit_start..quit_end];
+        assert!(
+            quit_block.contains("destroy_all_bubbles(app)")
+                && quit_block.contains("any_protected_window_geometry()"),
+            "Quit DuskBox must destroy bubbles and protect normal window-state when in popover mode"
+        );
+
+        // Native DuskBox / DuskBox [2] titles must never be overwritten by document.title updates.
+        for (name, src) in [
+            ("tray.rs", prod_tray),
+            ("lib.rs", prod_lib),
+            ("bubble.rs", prod_bubble),
+            ("bubble_win.rs", prod_bubble_win),
+        ] {
+            assert!(
+                !src.contains(".set_title("),
+                "production {name} must never overwrite DuskBox / DuskBox [2] native window titles"
+            );
+        }
+
+        // Unread counts must remain strictly document.title-driven with zero DOM scraping in init.js.
+        assert!(
+            !init_js.contains("document.title")
+                && !init_js.contains("MutationObserver")
+                && !init_js.contains("querySelector"),
+            "assets/init.js must never scrape the DOM or mutate document.title for unread tracking"
+        );
+    }
+
+    #[test]
+    fn minimized_window_snapshot_fallback_never_captures_iconic_minus_32000_bounds() {
+        let iconic_live = Some((-32000, -32000, 0, 0));
+        let disk_snap = NormalWindowSnapshot {
+            x: 240,
+            y: 110,
+            width: 1280,
+            height: 840,
+            maximized: true,
+        };
+
+        // 1. Minimized with cached `last_normal_bounds`: prefers cached normal bounds and ignores
+        //    `(-32000, -32000)` / `0x0` iconic live values.
+        let from_cached = resolve_normal_window_snapshot(
+            false,
+            true,
+            false,
+            Some((160, 90, 1180, 790)),
+            iconic_live,
+            || Some(disk_snap),
+        );
+        assert_eq!(
+            from_cached,
+            NormalWindowSnapshot {
+                x: 160,
+                y: 90,
+                width: 1180,
+                height: 790,
+                maximized: false,
+            }
+        );
+
+        // 2. Minimized without cached `last_normal_bounds`: falls back to `.window-state.json`.
+        let from_disk =
+            resolve_normal_window_snapshot(false, true, false, None, iconic_live, || {
+                Some(disk_snap)
+            });
+        assert_eq!(from_disk, disk_snap);
+
+        // 3. Minimized with neither cached bounds nor disk state: falls back to safe desktop defaults,
+        //    never `(-32000, -32000)` or `420x560`.
+        let from_default =
+            resolve_normal_window_snapshot(false, true, false, None, iconic_live, || None);
+        assert_eq!(from_default, DEFAULT_NORMAL_SNAPSHOT);
+        assert_ne!(from_default.x, -32000);
+        assert_ne!(from_default.y, -32000);
+        assert_eq!(from_default.width, 1200);
+        assert_eq!(from_default.height, 820);
+
+        // 4. Deferred `--minimized` startup still prefers `.window-state.json` directly.
+        let from_deferred = resolve_normal_window_snapshot(
+            true,
+            false,
+            false,
+            Some((160, 90, 1180, 790)),
+            Some((120, 80, 1200, 820)),
+            || Some(disk_snap),
+        );
+        assert_eq!(from_deferred, disk_snap);
+    }
+
+    #[test]
+    fn disabled_secondary_popover_geometry_preservation_restores_or_guards_across_reset() {
+        let state = AppState::with_secondary_enabled(true);
+        let secondary_normal = NormalWindowSnapshot {
+            x: 300,
+            y: 120,
+            width: 1150,
+            height: 780,
+            maximized: false,
+        };
+
+        // Case 1: Secondary is in Compact Popover Mode when disabled -> `prepare_hidden_normal_restore`
+        // extracts the saved normal bounds and clears popover HWND so the window can be restored
+        // while hidden BEFORE `window.destroy()`.
+        let sec = state.profile(ProfileId::Secondary);
+        assert!(sec.begin_compact_popover(secondary_normal));
+        sec.set_popover_hwnd(0x5555);
+        assert!(state.any_protected_window_geometry());
+
+        let restored = sec.prepare_hidden_normal_restore();
+        assert_eq!(restored, Some(secondary_normal));
+        assert_eq!(sec.bubble_bridge().popover_hwnd.load(Ordering::Acquire), 0);
+        assert!(!sec.is_compact_popover());
+        assert!(!sec.blocks_window_state_save());
+
+        // Case 2: If Secondary vanished or failed hidden restore while in popover mode,
+        // `mark_unrestored_popover_cache_guard` keeps `any_protected_window_geometry()` true
+        // ACROSS `reset_runtime()` so `420x620` never leaks into `.window-state.json`.
+        assert!(sec.begin_compact_popover(secondary_normal));
+        assert_eq!(sec.prepare_hidden_normal_restore(), Some(secondary_normal));
+        sec.mark_unrestored_popover_cache_guard();
+        sec.reset_runtime();
+        assert!(
+            sec.blocks_window_state_save(),
+            "unrestored popover cache guard must survive reset_runtime()"
+        );
+        assert!(
+            state.any_protected_window_geometry(),
+            "global window-state save must remain guarded until Secondary normal state is restored"
+        );
+
+        // Once Secondary is re-enabled and its saved state is cleanly restored, the guard clears.
+        sec.clear_unrestored_popover_cache_guard();
+        assert!(!sec.blocks_window_state_save());
+        assert!(!state.any_protected_window_geometry());
+    }
+
+    #[test]
+    fn mixed_dpi_popover_sizing_and_anchoring_avoids_overlap_and_clipping() {
+        // Hidden window previously on 100% (96 DPI) monitor; bubble sits on right edge of a
+        // 150% (144 DPI) monitor (`1920..4480` x `0..1400`).
+        let mon_150_work = bubble::ScreenRect::new(1920, 0, 4480, 1400);
+        let effective_150 = resolve_target_monitor_dpi(144, 96);
+        assert_eq!(effective_150, 144);
+
+        let inner_150 = popover_physical_inner_size(effective_150);
+        assert_eq!(inner_150, ScreenSize::new(630, 930));
+
+        // Even if `outer_size()` momentarily returns stale 96-DPI dimensions (`436x659`),
+        // `resolve_popover_outer_size` clamps up to `target_inner` so the popover never overlaps.
+        let clamped_stale = resolve_popover_outer_size(Some((436, 659)), inner_150);
+        assert_eq!(clamped_stale, ScreenSize::new(630, 930));
+
+        // Once Windows reports the true 150% outer size (with 150% title bar + borders):
+        let actual_outer_150 = resolve_popover_outer_size(Some((654, 988)), inner_150);
+        assert_eq!(actual_outer_150, ScreenSize::new(654, 988));
+
+        let bubble_size_150 = bubble::bubble_pixel_size(144);
+        let bubble_pos_150 = bubble::default_bubble_position(ProfileId::Primary, mon_150_work, 144);
+        let anchor_150 = bubble::compute_popover_position(
+            bubble_pos_150,
+            bubble_size_150,
+            actual_outer_150,
+            mon_150_work,
+            144,
+        );
+
+        // Must stay strictly inside monitor work area and completely to the left of the bubble.
+        assert!(anchor_150.x >= mon_150_work.left);
+        assert!(anchor_150.y >= mon_150_work.top);
+        assert!(anchor_150.x + actual_outer_150.width <= bubble_pos_150.x);
+        assert!(anchor_150.y + actual_outer_150.height <= mon_150_work.bottom);
+
+        // Also check a 125% (120 DPI) left-edge bubble on a negative-X secondary monitor.
+        let mon_125_work = bubble::ScreenRect::new(-1920, 0, 0, 1040);
+        let effective_125 = resolve_target_monitor_dpi(120, 120);
+        let inner_125 = popover_physical_inner_size(effective_125);
+        assert_eq!(inner_125, ScreenSize::new(525, 775));
+        let outer_125 = resolve_popover_outer_size(Some((545, 823)), inner_125);
+        let bubble_size_125 = bubble::bubble_pixel_size(120);
+        let bubble_pos_125 = ScreenPoint::new(-1912, 320);
+        let anchor_125 = bubble::compute_popover_position(
+            bubble_pos_125,
+            bubble_size_125,
+            outer_125,
+            mon_125_work,
+            120,
+        );
+        assert!(anchor_125.x >= bubble_pos_125.x + bubble_size_125);
+        assert!(anchor_125.x + outer_125.width <= mon_125_work.right);
+        assert!(anchor_125.y >= mon_125_work.top);
+        assert!(anchor_125.y + outer_125.height <= mon_125_work.bottom);
     }
 }

@@ -1,3 +1,5 @@
+pub mod bubble;
+pub mod bubble_win;
 pub mod config;
 pub mod nav_gate;
 pub mod platform_win;
@@ -45,6 +47,18 @@ where
 #[must_use]
 pub const fn should_boot_secondary(config: &AppConfig) -> bool {
     config.secondary_enabled
+}
+
+/// Returns `true` when `profile`'s native Win32 floating bubble should be spawned on startup.
+///
+/// Zero-idle-cost invariant: bubbles are strictly opt-in (`false` by default), and Secondary's
+/// bubble is never spawned while `secondary_enabled` is `false`.
+#[must_use]
+pub const fn should_boot_bubble(config: &AppConfig, profile: ProfileId) -> bool {
+    match profile {
+        ProfileId::Primary => config.primary.bubble_enabled,
+        ProfileId::Secondary => config.secondary_enabled && config.secondary.bubble_enabled,
+    }
 }
 
 /// Pure side-effect plan for `on_new_window`; every branch denies unmanaged popups and
@@ -271,6 +285,10 @@ fn create_profile_window(
     } else {
         if let Err(err) = window.restore_state(tray::window_state_flags()) {
             eprintln!("DuskBox: failed to restore window state ({profile:?}): {err}");
+        } else if let Some(state) = app.try_state::<AppState>() {
+            state
+                .profile(profile)
+                .clear_unrestored_popover_cache_guard();
         }
         if let Err(err) = window.show() {
             eprintln!("DuskBox: failed to show window ({profile:?}): {err}");
@@ -281,6 +299,124 @@ fn create_profile_window(
     }
 
     Ok(window)
+}
+
+/// Enables or disables `profile`'s native Win32 floating bubble at runtime, persisting the
+/// preference without wiping saved bubble coordinates.
+///
+/// Rapid toggles are coalesced and serialized per profile via `BubbleManager::toggle_coordinator`
+/// so toggling can never leak threads or leave orphaned HWNDs.
+pub fn set_bubble_enabled(app: &AppHandle, profile: ProfileId, enabled: bool) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if !state
+        .bubbles()
+        .toggle_coordinator(profile)
+        .enqueue_toggle(enabled)
+    {
+        return;
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_handle.try_state::<AppState>() else {
+            return;
+        };
+        state
+            .bubbles()
+            .toggle_coordinator(profile)
+            .run_worker(|desired| {
+                apply_bubble_enabled(&app_handle, profile, desired);
+            });
+    });
+}
+
+fn sync_bubble_menu_if_idle(state: &AppState, profile: ProfileId, checked: bool) {
+    if !state
+        .bubbles()
+        .toggle_coordinator(profile)
+        .has_pending_toggle()
+    {
+        state.profile(profile).sync_bubble_menu_checked(checked);
+    }
+}
+
+fn apply_bubble_enabled(app: &AppHandle, profile: ProfileId, enabled: bool) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    if enabled {
+        if state.is_updating.load(Ordering::Acquire) {
+            sync_bubble_menu_if_idle(&state, profile, state.bubbles().is_running(profile));
+            return;
+        }
+        if profile.is_secondary() && !state.secondary_enabled.load(Ordering::Acquire) {
+            state.bubbles().destroy_bubble(ProfileId::Secondary);
+            sync_bubble_menu_if_idle(&state, profile, false);
+            return;
+        }
+
+        let saved_pos = state.config_snapshot().bubble_position(profile);
+        let bridge = state.profile(profile).bubble_bridge();
+        match state
+            .bubbles()
+            .ensure_started(app, profile, saved_pos, bridge)
+        {
+            Ok(()) => {
+                // Re-check update and Secondary enable state in case either changed mid-spawn.
+                if state.is_updating.load(Ordering::Acquire)
+                    || (profile.is_secondary() && !state.secondary_enabled.load(Ordering::Acquire))
+                {
+                    state.bubbles().destroy_bubble(profile);
+                    sync_bubble_menu_if_idle(&state, profile, false);
+                    return;
+                }
+                if let Err(err) =
+                    state.update_config(app, |cfg| cfg.set_bubble_enabled(profile, true))
+                {
+                    eprintln!(
+                        "DuskBox: failed to persist bubble_enabled=true ({profile:?}): {err}"
+                    );
+                }
+                sync_bubble_menu_if_idle(&state, profile, true);
+            }
+            Err(err) => {
+                eprintln!("DuskBox: failed to start floating bubble ({profile:?}): {err}");
+                sync_bubble_menu_if_idle(&state, profile, false);
+            }
+        }
+    } else {
+        // Persist opt-out without wiping saved bubble coordinates.
+        if let Err(err) = state.update_config(app, |cfg| cfg.set_bubble_enabled(profile, false)) {
+            eprintln!("DuskBox: failed to persist bubble_enabled=false ({profile:?}): {err}");
+        }
+        state.bubbles().destroy_bubble(profile);
+        sync_bubble_menu_if_idle(&state, profile, false);
+    }
+}
+
+/// Updates the `bubble_snap_to_edge` preference in `config.json` and notifies active bubbles.
+pub fn set_bubble_snap_to_edge(app: &AppHandle, enabled: bool, snap_target: Option<ProfileId>) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if let Err(err) = state.update_config(app, |cfg| cfg.bubble_snap_to_edge = enabled) {
+        eprintln!("DuskBox: failed to persist bubble_snap_to_edge={enabled}: {err}");
+    }
+    state.sync_snap_to_edge_bridges(enabled);
+    state.bubbles().notify_snap_changed(enabled, snap_target);
+}
+
+/// Atomically persists a floating bubble's physical `(x, y)` coordinates in `config.json`.
+pub fn persist_bubble_position(app: &AppHandle, profile: ProfileId, pos: (i32, i32)) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if let Err(err) = state.update_config(app, |cfg| cfg.set_bubble_position(profile, Some(pos))) {
+        eprintln!("DuskBox: failed to persist bubble position ({profile:?}): {err}");
+    }
 }
 
 /// Enables or disables the isolated Secondary Account at runtime, persisting the preference.
@@ -465,31 +601,46 @@ fn apply_secondary_enabled(app_handle: AppHandle, enabled: bool) {
             tray::show_and_focus_profile(&app_handle, ProfileId::Secondary);
         }
 
-        if let Err(err) = config::save_app_config(
-            &app_handle,
-            &AppConfig {
-                secondary_enabled: true,
-            },
-        ) {
-            eprintln!("DuskBox: failed to persist secondary_enabled=true: {err}");
-        }
         if let Some(s) = state.as_ref() {
+            if let Err(err) = s.update_config(&app_handle, |cfg| cfg.secondary_enabled = true) {
+                eprintln!("DuskBox: failed to persist secondary_enabled=true: {err}");
+            }
             s.secondary_enabled.store(true, Ordering::Release);
             sync_secondary_menu_if_idle(s, true);
+
+            let cfg = s.config_snapshot();
+            if should_boot_bubble(&cfg, ProfileId::Secondary) {
+                let bridge = s.profile(ProfileId::Secondary).bubble_bridge();
+                if let Err(err) = s.bubbles().ensure_started(
+                    &app_handle,
+                    ProfileId::Secondary,
+                    cfg.bubble_position(ProfileId::Secondary),
+                    bridge,
+                ) {
+                    eprintln!("DuskBox: failed to restore Secondary floating bubble: {err}");
+                    s.profile(ProfileId::Secondary)
+                        .sync_bubble_menu_checked(false);
+                }
+            }
         }
     } else {
-        // Persist geometry before destroying the Secondary window so re-enabling later
-        // restores the user's preferred placement.
-        tray::save_window_state_safely(&app_handle);
+        // Restore Secondary's normal desktop bounds (while keeping it hidden) BEFORE calling
+        // `window.destroy()` so `tauri-plugin-window-state`'s in-memory cache never retains
+        // `420x620` compact popover bounds and overwrites `.window-state.json` on a later save.
+        let restored_hidden =
+            tray::restore_hidden_normal_geometry_before_destroy(&app_handle, ProfileId::Secondary);
+        if restored_hidden.is_none_or(|snap| !snap.maximized) {
+            tray::save_window_state_safely(&app_handle);
+        }
         tray::cancel_low_memory_timer(&app_handle, ProfileId::Secondary);
 
-        if let Err(err) = config::save_app_config(
-            &app_handle,
-            &AppConfig {
-                secondary_enabled: false,
-            },
-        ) {
-            eprintln!("DuskBox: failed to persist secondary_enabled=false: {err}");
+        if let Some(s) = state.as_ref() {
+            s.secondary_enabled.store(false, Ordering::Release);
+            // Preserve Secondary's saved bubble position and profile directory on disable.
+            if let Err(err) = s.update_config(&app_handle, |cfg| cfg.secondary_enabled = false) {
+                eprintln!("DuskBox: failed to persist secondary_enabled=false: {err}");
+            }
+            s.bubbles().destroy_bubble(ProfileId::Secondary);
         }
 
         // Remove the Secondary tray icon first so no clicks can target a tearing-down window,
@@ -501,6 +652,7 @@ fn apply_secondary_enabled(app_handle: AppHandle, enabled: bool) {
         // Reset transient runtime state AFTER window teardown and tray removal so late
         // title/navigation callbacks cannot leave stale unread counts or an armed fallback flag.
         if let Some(s) = state.as_ref() {
+            s.bubbles().destroy_bubble(ProfileId::Secondary);
             s.secondary_enabled.store(false, Ordering::Release);
             s.profile(ProfileId::Secondary).reset_runtime();
             sync_secondary_menu_if_idle(s, false);
@@ -509,7 +661,8 @@ fn apply_secondary_enabled(app_handle: AppHandle, enabled: bool) {
 }
 
 /// Handles `WindowEvent::Destroyed` for `"secondary"`, waking any bounded teardown wait and
-/// guaranteeing that a live Secondary tray icon can never remain attached to a destroyed window.
+/// guaranteeing that a live Secondary tray icon or floating bubble can never remain attached to
+/// a destroyed window.
 fn handle_secondary_window_destroyed(app: &AppHandle) {
     tray::remove_secondary_tray(app);
 
@@ -517,8 +670,18 @@ fn handle_secondary_window_destroyed(app: &AppHandle) {
         return;
     };
 
+    state.bubbles().destroy_bubble(ProfileId::Secondary);
+
     let was_expected_teardown = state.secondary_lifecycle().notify_window_destroyed();
     if !was_expected_teardown && !state.is_updating.load(Ordering::Acquire) {
+        if state
+            .profile(ProfileId::Secondary)
+            .blocks_window_state_save()
+        {
+            state
+                .profile(ProfileId::Secondary)
+                .mark_unrestored_popover_cache_guard();
+        }
         state.secondary_enabled.store(false, Ordering::Release);
         state.profile(ProfileId::Secondary).reset_runtime();
         sync_secondary_menu_if_idle(&state, false);
@@ -555,15 +718,16 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let app_config = config::load_app_config(&app_handle);
             let boot_secondary = should_boot_secondary(&app_config);
+            let boot_primary_bubble = should_boot_bubble(&app_config, ProfileId::Primary);
 
-            app.manage(AppState::with_secondary_enabled(boot_secondary));
+            app.manage(AppState::from_config(app_config));
             app.manage(updater::UpdaterManager::new(
                 &app.package_info().version.to_string(),
             ));
 
-            tray::setup_primary_tray(&app_handle, boot_secondary)?;
+            tray::setup_primary_tray(&app_handle, boot_secondary, boot_primary_bubble)?;
 
-            // Zero idle cost when disabled: never create Secondary window or tray unless enabled.
+            // Zero idle cost when disabled: never create Secondary window, tray, or bubble unless enabled.
             if boot_secondary {
                 let secondary_result = {
                     create_profile_window(&app_handle, ProfileId::Secondary, start_minimized, false)
@@ -576,9 +740,27 @@ pub fn run() {
                         let _ = window.destroy();
                     }
                     if let Some(state) = app.try_state::<AppState>() {
+                        state.bubbles().destroy_bubble(ProfileId::Secondary);
                         state.secondary_enabled.store(false, Ordering::Release);
                         state.profile(ProfileId::Secondary).reset_runtime();
                         state.sync_secondary_menu_checked(false);
+                    }
+                } else if should_boot_bubble(&app_config, ProfileId::Secondary)
+                    && let Some(state) = app.try_state::<AppState>()
+                {
+                    let bridge = state.profile(ProfileId::Secondary).bubble_bridge();
+                    if let Err(err) = state.bubbles().ensure_started(
+                        &app_handle,
+                        ProfileId::Secondary,
+                        app_config.bubble_position(ProfileId::Secondary),
+                        bridge,
+                    ) {
+                        eprintln!(
+                            "DuskBox: failed to start Secondary floating bubble on boot: {err}"
+                        );
+                        state
+                            .profile(ProfileId::Secondary)
+                            .sync_bubble_menu_checked(false);
                     }
                 }
             }
@@ -589,6 +771,21 @@ pub fn run() {
                 start_minimized,
                 !start_minimized,
             )?;
+
+            if boot_primary_bubble && let Some(state) = app.try_state::<AppState>() {
+                let bridge = state.profile(ProfileId::Primary).bubble_bridge();
+                if let Err(err) = state.bubbles().ensure_started(
+                    &app_handle,
+                    ProfileId::Primary,
+                    app_config.bubble_position(ProfileId::Primary),
+                    bridge,
+                ) {
+                    eprintln!("DuskBox: failed to start Primary floating bubble on boot: {err}");
+                    state
+                        .profile(ProfileId::Primary)
+                        .sync_bubble_menu_checked(false);
+                }
+            }
 
             updater::schedule_startup_check(&app_handle);
 
@@ -606,6 +803,43 @@ pub fn run() {
                     if should_intercept_profile_close(is_updating) {
                         api.prevent_close();
                         tray::hide_profile_to_tray(window.app_handle(), profile);
+                    }
+                }
+                WindowEvent::Resized(size) => {
+                    let is_minimized = window.is_minimized().unwrap_or(false);
+                    if size.width == 0 && size.height == 0 && is_minimized {
+                        // Minimizing a compact popover hides it to tray and releases always_on_top.
+                        if window
+                            .try_state::<AppState>()
+                            .is_some_and(|state| state.profile(profile).is_compact_popover())
+                        {
+                            tray::hide_profile_to_tray(window.app_handle(), profile);
+                        }
+                    } else if !is_minimized
+                        && !window.is_maximized().unwrap_or(false)
+                        && let Some(state) = window.try_state::<AppState>()
+                    {
+                        let prof = state.profile(profile);
+                        if !prof.blocks_window_state_save()
+                            && !prof.pending_state_restore.load(Ordering::Acquire)
+                            && let Ok(pos) = window.outer_position()
+                        {
+                            prof.record_normal_bounds(pos.x, pos.y, size.width, size.height);
+                        }
+                    }
+                }
+                WindowEvent::Moved(pos) => {
+                    if !window.is_minimized().unwrap_or(false)
+                        && !window.is_maximized().unwrap_or(false)
+                        && let Some(state) = window.try_state::<AppState>()
+                    {
+                        let prof = state.profile(profile);
+                        if !prof.blocks_window_state_save()
+                            && !prof.pending_state_restore.load(Ordering::Acquire)
+                            && let Ok(size) = window.inner_size()
+                        {
+                            prof.record_normal_bounds(pos.x, pos.y, size.width, size.height);
+                        }
                     }
                 }
                 WindowEvent::ThemeChanged(_) => {
@@ -655,13 +889,41 @@ mod tests {
 
     #[test]
     fn secondary_boot_policy_enforces_zero_idle_cost_by_default() {
-        assert!(!should_boot_secondary(&AppConfig::default()));
-        assert!(!should_boot_secondary(&AppConfig {
-            secondary_enabled: false
-        }));
-        assert!(should_boot_secondary(&AppConfig {
-            secondary_enabled: true
-        }));
+        let default_cfg = AppConfig::default();
+        assert!(!should_boot_secondary(&default_cfg));
+        assert!(!should_boot_bubble(&default_cfg, ProfileId::Primary));
+        assert!(!should_boot_bubble(&default_cfg, ProfileId::Secondary));
+
+        // Secondary bubble must NEVER boot while secondary_enabled is false (even if opted in).
+        let sec_disabled_bubble_on = AppConfig {
+            secondary_enabled: false,
+            primary: config::ProfileBubbleConfig {
+                bubble_enabled: true,
+                bubble_position: None,
+            },
+            secondary: config::ProfileBubbleConfig {
+                bubble_enabled: true,
+                bubble_position: Some((1800, 420)),
+            },
+            ..AppConfig::default()
+        };
+        assert!(!should_boot_secondary(&sec_disabled_bubble_on));
+        assert!(should_boot_bubble(
+            &sec_disabled_bubble_on,
+            ProfileId::Primary
+        ));
+        assert!(!should_boot_bubble(
+            &sec_disabled_bubble_on,
+            ProfileId::Secondary
+        ));
+
+        let both_on = AppConfig {
+            secondary_enabled: true,
+            ..sec_disabled_bubble_on
+        };
+        assert!(should_boot_secondary(&both_on));
+        assert!(should_boot_bubble(&both_on, ProfileId::Primary));
+        assert!(should_boot_bubble(&both_on, ProfileId::Secondary));
     }
 
     #[test]
@@ -1069,11 +1331,13 @@ mod tests {
 
     #[test]
     fn secondary_disable_lifecycle_preserves_profile_storage_and_cleans_up_runtime() {
-        // Production code across lib.rs, tray.rs, and profile.rs must never delete profile directories.
+        // Production code across lib.rs, tray.rs, profile.rs, bubble.rs, and bubble_win.rs must never delete profile directories.
         for (name, source) in [
             ("lib.rs", include_str!("lib.rs")),
             ("tray.rs", include_str!("tray.rs")),
             ("profile.rs", include_str!("profile.rs")),
+            ("bubble.rs", include_str!("bubble.rs")),
+            ("bubble_win.rs", include_str!("bubble_win.rs")),
         ] {
             let prod_source = source.split("#[cfg(test)]").next().unwrap_or("");
             assert!(
@@ -1088,11 +1352,28 @@ mod tests {
             .unwrap_or("");
         assert!(
             prod_lib.contains("window.destroy()")
+                && prod_lib.contains("tray::restore_hidden_normal_geometry_before_destroy(")
                 && prod_lib.contains("tray::remove_secondary_tray(&app_handle)")
+                && prod_lib.contains("s.bubbles().destroy_bubble(ProfileId::Secondary)")
                 && prod_lib
                     .contains("tray::cancel_low_memory_timer(&app_handle, ProfileId::Secondary)")
                 && prod_lib.contains("s.profile(ProfileId::Secondary).reset_runtime()"),
-            "disabling Secondary must destroy its window, remove its tray, cancel its timer, and reset runtime state"
+            "disabling Secondary must restore hidden normal geometry before destroy, destroy its bubble and window, remove its tray, cancel its timer, and reset runtime state"
+        );
+    }
+
+    #[test]
+    fn release_version_is_synced_across_cargo_tauri_and_updater_ui() {
+        let pkg_version = env!("CARGO_PKG_VERSION");
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .unwrap_or_else(|err| panic!("tauri.conf.json must parse: {err}"));
+        assert_eq!(conf["version"].as_str(), Some(pkg_version));
+
+        let updater_html = include_str!("../../ui/updater.html");
+        let expected_badge = format!(">v{pkg_version}<");
+        assert!(
+            updater_html.contains(&expected_badge),
+            "ui/updater.html fallback badge must contain {expected_badge}"
         );
     }
 

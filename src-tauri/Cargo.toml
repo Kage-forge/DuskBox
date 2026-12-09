@@ -1,6 +1,6 @@
 [package]
 name = "duskbox"
-version = "0.4.0"
+version = "0.5.0"
 description = "A lightweight, auditable, distraction-free Windows desktop client for Facebook Messenger."
 authors = ["Kage-forge"]
 license = "GPL-3.0-only"
@@ -31,7 +31,17 @@ tauri-plugin-updater = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_Registry"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-core = "0.62"
 
 [profile.release]
