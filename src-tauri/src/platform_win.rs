@@ -36,6 +36,114 @@ pub enum MemoryTarget {
     Low,
 }
 
+/// Per-profile media permission toggle snapshot enforced by WebView2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallPermissions {
+    pub allow_microphone: bool,
+    pub allow_camera: bool,
+}
+
+/// Decision returned by DuskBox's fail-closed WebView2 permission evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Allow,
+    Deny,
+}
+
+/// Exact HTTPS origins allowed to request Microphone, Camera, and Autoplay permissions.
+pub const PERMISSION_ALLOWLISTED_ORIGINS: &[&str] = &[
+    "https://www.messenger.com",
+    "https://messenger.com",
+    "https://www.facebook.com",
+    "https://web.facebook.com",
+    "https://m.facebook.com",
+];
+
+/// WebView2 `COREWEBVIEW2_PERMISSION_KIND` integer values verified against SDK bindings.
+pub const PERMISSION_KIND_UNKNOWN: i32 = 0;
+pub const PERMISSION_KIND_MICROPHONE: i32 = 1;
+pub const PERMISSION_KIND_CAMERA: i32 = 2;
+pub const PERMISSION_KIND_GEOLOCATION: i32 = 3;
+pub const PERMISSION_KIND_NOTIFICATIONS: i32 = 4;
+pub const PERMISSION_KIND_OTHER_SENSORS: i32 = 5;
+pub const PERMISSION_KIND_CLIPBOARD_READ: i32 = 6;
+pub const PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS: i32 = 7;
+pub const PERMISSION_KIND_FILE_READ_WRITE: i32 = 8;
+pub const PERMISSION_KIND_AUTOPLAY: i32 = 9;
+pub const PERMISSION_KIND_LOCAL_FONTS: i32 = 10;
+pub const PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES: i32 = 11;
+pub const PERMISSION_KIND_WINDOW_MANAGEMENT: i32 = 12;
+
+/// Returns `true` ONLY when `raw_uri` is a valid HTTPS URL whose exact origin (default port,
+/// no userinfo, no trailing DNS dot) matches [`PERMISSION_ALLOWLISTED_ORIGINS`].
+#[must_use]
+pub fn is_permission_allowlisted_uri(raw_uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw_uri) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    if raw_host.ends_with('.') {
+        return false;
+    }
+    let origin = url.origin().ascii_serialization();
+    PERMISSION_ALLOWLISTED_ORIGINS.contains(&origin.as_str())
+}
+
+/// Evaluates a WebView2 `PermissionRequested` event against DuskBox's fail-closed origin and
+/// permission-kind policy.
+#[must_use]
+pub fn evaluate_permission_request(
+    raw_uri: &str,
+    permission_kind: i32,
+    permissions: CallPermissions,
+) -> PermissionDecision {
+    if !is_permission_allowlisted_uri(raw_uri) {
+        return PermissionDecision::Deny;
+    }
+
+    match permission_kind {
+        PERMISSION_KIND_MICROPHONE => {
+            if permissions.allow_microphone {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny
+            }
+        }
+        PERMISSION_KIND_CAMERA => {
+            if permissions.allow_camera {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny
+            }
+        }
+        PERMISSION_KIND_AUTOPLAY => PermissionDecision::Allow,
+        _ => PermissionDecision::Deny,
+    }
+}
+
+/// Returns `true` when a stored non-default WebView2 profile permission (`raw_origin`,
+/// `permission_kind`) is NOT one of DuskBox's explicitly managed Meta call permissions and
+/// must be reset to `COREWEBVIEW2_PERMISSION_STATE_DEFAULT` on startup so legacy `v0.5.0`
+/// profile grants (such as Notifications, Geolocation, ClipboardRead, or non-allowlisted
+/// origins) can never silently bypass `PermissionRequested`.
+#[must_use]
+pub fn should_reset_stored_profile_permission(raw_origin: &str, permission_kind: i32) -> bool {
+    !(is_permission_allowlisted_uri(raw_origin)
+        && matches!(
+            permission_kind,
+            PERMISSION_KIND_MICROPHONE | PERMISSION_KIND_CAMERA | PERMISSION_KIND_AUTOPLAY
+        ))
+}
+
 /// WebView2 `COREWEBVIEW2_WEB_ERROR_STATUS` integer values used for offline filtering.
 pub const WEB_ERROR_SERVER_UNREACHABLE: i32 = 6;
 pub const WEB_ERROR_TIMEOUT: i32 = 7;
@@ -237,6 +345,89 @@ pub fn install_offline_navigation_handler(window: &WebviewWindow, profile: Profi
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (window, profile);
+    }
+}
+
+/// Attaches DuskBox's fail-closed WebView2 `PermissionRequested` handler to `window` (for both
+/// profile windows and managed `call-*` child windows) and optionally synchronizes the owning
+/// `ICoreWebView2Profile4` permission state across all 5 allowlisted HTTPS Meta origins.
+pub fn install_permission_handler(
+    window: &WebviewWindow,
+    profile: ProfileId,
+    sync_profile_state: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let app_handle = window.app_handle().clone();
+
+        if let Err(err) = window.with_webview(move |platform_webview| {
+            let controller = platform_webview.controller();
+            attach_permission_requested_handler(&controller, app_handle.clone(), profile);
+            if sync_profile_state {
+                // Read live permissions on the UI thread right before syncing so a rapid toggle
+                // cannot be overwritten by a stale pre-dispatch snapshot.
+                let live_perms = app_handle
+                    .try_state::<AppState>()
+                    .map(|state| state.profile(profile).call_permissions())
+                    .unwrap_or_default();
+                sync_webview2_profile_permissions(&controller, profile, live_perms, true);
+            }
+        }) {
+            eprintln!("DuskBox: failed to attach permission handler ({profile:?}): {err}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, profile, sync_profile_state);
+    }
+}
+
+/// Immediately synchronizes `profile`'s `ICoreWebView2Profile4` permission state across all 5
+/// allowlisted HTTPS Meta origins so Chromium's cached profile permissions (including immediate
+/// revocation) match the user's current `Allow Microphone` and `Allow Camera` tray toggles across
+/// the profile window and any open `call-*` windows sharing its WebView2 environment.
+pub fn sync_profile_permissions(
+    app: &AppHandle,
+    profile: ProfileId,
+    _permissions: CallPermissions,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let target_window = app.get_webview_window(profile.window_label()).or_else(|| {
+            app.try_state::<AppState>().and_then(|state| {
+                state
+                    .profile(profile)
+                    .active_call_windows()
+                    .into_iter()
+                    .find_map(|label| app.get_webview_window(&label))
+            })
+        });
+
+        let Some(window) = target_window else {
+            return;
+        };
+
+        let app_handle = app.clone();
+        if let Err(err) = window.with_webview(move |platform_webview| {
+            // Re-read the latest live toggle state on the UI thread (failing closed if AppState
+            // is unavailable) so queued callbacks never write a stale ALLOW after an OFF toggle.
+            let live_perms = app_handle
+                .try_state::<AppState>()
+                .map(|state| state.profile(profile).call_permissions())
+                .unwrap_or_default();
+            sync_webview2_profile_permissions(
+                &platform_webview.controller(),
+                profile,
+                live_perms,
+                false,
+            );
+        }) {
+            eprintln!("DuskBox: failed to sync WebView2 profile permissions ({profile:?}): {err}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, profile, _permissions);
     }
 }
 
@@ -652,6 +843,317 @@ fn attach_navigation_completed_handler(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn permission_state_from_decision(
+    decision: PermissionDecision,
+) -> webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_STATE {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    };
+
+    match decision {
+        PermissionDecision::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        PermissionDecision::Deny => COREWEBVIEW2_PERMISSION_STATE_DENY,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_permission_requested_handler(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    app_handle: AppHandle,
+    profile: ProfileId,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, ICoreWebView2, ICoreWebView2PermissionRequestedEventArgs,
+        ICoreWebView2PermissionRequestedEventArgs2, ICoreWebView2PermissionRequestedEventArgs3,
+    };
+    use webview2_com::{PermissionRequestedEventHandler, take_pwstr};
+    use windows_core::{Interface, PWSTR};
+
+    // SAFETY: `controller` is a valid COM pointer provided by `with_webview` on the UI thread.
+    let core = match unsafe { controller.CoreWebView2() } {
+        Ok(core) => core,
+        Err(err) => {
+            eprintln!(
+                "DuskBox: CoreWebView2 unavailable for PermissionRequested hook ({profile:?}): {err}"
+            );
+            return;
+        }
+    };
+
+    let handler = PermissionRequestedEventHandler::create(Box::new(
+        move |_sender: Option<ICoreWebView2>,
+              args: Option<ICoreWebView2PermissionRequestedEventArgs>| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+
+            let mut raw_uri = PWSTR::null();
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+
+            // SAFETY: `args` is a valid WebView2 event args COM pointer for the duration of this
+            // callback; `raw_uri` and `kind` are valid stack out-pointers, and `take_pwstr` frees
+            // the CoTaskMem-allocated UTF-16 buffer returned by `Uri`.
+            let uri = match unsafe { args.Uri(&raw mut raw_uri) } {
+                Ok(()) => take_pwstr(raw_uri),
+                Err(_) => {
+                    if !raw_uri.is_null() {
+                        let _ = take_pwstr(raw_uri);
+                    }
+                    String::new()
+                }
+            };
+            let kind_ok = unsafe { args.PermissionKind(&raw mut kind) }.is_ok();
+
+            let permissions = app_handle
+                .try_state::<AppState>()
+                .map(|state| state.profile(profile).call_permissions())
+                .unwrap_or_default();
+
+            let decision = if kind_ok {
+                evaluate_permission_request(&uri, kind.0, permissions)
+            } else {
+                PermissionDecision::Deny
+            };
+
+            let target_state = permission_state_from_decision(decision);
+
+            // SAFETY: `args` is valid on the WebView2 UI thread; `SetSavesInProfile`, `SetState`,
+            // and `SetHandled` are standard WebView2 COM calls. Never save ad-hoc decisions in
+            // Chromium's profile store from prompts; DuskBox manages profile state explicitly.
+            unsafe {
+                if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    let _ = args3.SetSavesInProfile(false);
+                }
+                let _ = args.SetState(target_state);
+                if let Ok(args2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                    let _ = args2.SetHandled(true);
+                }
+            }
+
+            Ok(())
+        },
+    ));
+
+    let mut token: i64 = 0;
+    // SAFETY: `core` is valid on the UI thread, `handler` is a valid COM event handler, and
+    // `token` is a valid writable `i64` out-parameter. The handler lives for the lifetime of the
+    // WebView2 window.
+    if let Err(err) = unsafe { core.add_PermissionRequested(&handler, &raw mut token) } {
+        eprintln!("DuskBox: failed to register PermissionRequested handler ({profile:?}): {err}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_webview2_profile_permissions(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    profile: ProfileId,
+    permissions: CallPermissions,
+    purge_stale_overrides: bool,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, ICoreWebView2_13, ICoreWebView2Profile4,
+    };
+    use webview2_com::SetPermissionStateCompletedHandler;
+    use windows_core::{HSTRING, Interface};
+
+    // SAFETY: `controller` is a valid COM pointer provided by `with_webview` on the UI thread.
+    let core = match unsafe { controller.CoreWebView2() } {
+        Ok(core) => core,
+        Err(err) => {
+            eprintln!(
+                "DuskBox: CoreWebView2 unavailable for profile permission sync ({profile:?}): {err}"
+            );
+            return;
+        }
+    };
+
+    let Ok(webview13) = core.cast::<ICoreWebView2_13>() else {
+        eprintln!(
+            "DuskBox: WebView2 runtime does not support ICoreWebView2_13; skipping profile permission sync"
+        );
+        return;
+    };
+
+    // SAFETY: `webview13` was obtained via successful `QueryInterface` on the UI thread.
+    let wv_profile = match unsafe { webview13.Profile() } {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("DuskBox: ICoreWebView2_13::Profile unavailable ({profile:?}): {err}");
+            return;
+        }
+    };
+
+    let Ok(profile4) = wv_profile.cast::<ICoreWebView2Profile4>() else {
+        eprintln!(
+            "DuskBox: WebView2 runtime does not support ICoreWebView2Profile4; skipping profile permission sync"
+        );
+        return;
+    };
+
+    let mic_state = permission_state_from_decision(if permissions.allow_microphone {
+        PermissionDecision::Allow
+    } else {
+        PermissionDecision::Deny
+    });
+    let cam_state = permission_state_from_decision(if permissions.allow_camera {
+        PermissionDecision::Allow
+    } else {
+        PermissionDecision::Deny
+    });
+    let autoplay_state = permission_state_from_decision(PermissionDecision::Allow);
+
+    let entries = [
+        (COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, mic_state),
+        (COREWEBVIEW2_PERMISSION_KIND_CAMERA, cam_state),
+        (COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, autoplay_state),
+    ];
+
+    for origin in PERMISSION_ALLOWLISTED_ORIGINS {
+        let origin_hstring = HSTRING::from(*origin);
+        for (kind, state) in entries {
+            let completed = SetPermissionStateCompletedHandler::create(Box::new(move |res| {
+                if let Err(err) = res {
+                    eprintln!(
+                        "DuskBox: SetPermissionState async completion failed ({profile:?}, {origin}, kind={}): {err}",
+                        kind.0
+                    );
+                }
+                Ok(())
+            }));
+
+            // SAFETY: `profile4` is valid on the UI thread, `origin_hstring` is a valid UTF-16
+            // `HSTRING`, `kind` and `state` are valid WebView2 enum constants, and `completed` is
+            // a valid COM callback handler.
+            if let Err(err) =
+                unsafe { profile4.SetPermissionState(kind, &origin_hstring, state, &completed) }
+            {
+                eprintln!(
+                    "DuskBox: SetPermissionState failed ({profile:?}, {origin}, kind={}): {err}",
+                    kind.0
+                );
+            }
+        }
+    }
+
+    if purge_stale_overrides {
+        purge_stale_webview2_profile_permissions(&profile4, profile);
+    }
+}
+
+/// Enumerates all non-default permissions stored in `profile4` and resets any non-managed entry
+/// (such as legacy `v0.5.0` Notifications/Geolocation/ClipboardRead grants or permissions saved
+/// for non-allowlisted origins) back to `COREWEBVIEW2_PERMISSION_STATE_DEFAULT` so they can never
+/// silently bypass `PermissionRequested`.
+#[cfg(target_os = "windows")]
+fn purge_stale_webview2_profile_permissions(
+    profile4: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile4,
+    profile: ProfileId,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+        ICoreWebView2PermissionSettingCollectionView,
+    };
+    use webview2_com::{
+        GetNonDefaultPermissionSettingsCompletedHandler, SetPermissionStateCompletedHandler,
+        take_pwstr,
+    };
+    use windows_core::{HSTRING, PWSTR};
+
+    // Clone `profile4` into the one-shot completion callback (dropped as soon as WebView2 invokes
+    // the handler, avoiding any persistent COM reference cycle).
+    let profile4_for_cb = profile4.clone();
+    let handler = GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(
+        move |res: windows_core::Result<()>,
+              collection: Option<ICoreWebView2PermissionSettingCollectionView>| {
+            if let Err(err) = res {
+                eprintln!(
+                    "DuskBox: GetNonDefaultPermissionSettings completion failed ({profile:?}): {err}"
+                );
+                return Ok(());
+            }
+            let Some(collection) = collection else {
+                return Ok(());
+            };
+
+            let mut count: u32 = 0;
+            // SAFETY: `collection` is a valid WebView2 COM interface on the UI thread and
+            // `count` is a valid stack out-pointer.
+            if let Err(err) = unsafe { collection.Count(&raw mut count) } {
+                eprintln!(
+                    "DuskBox: ICoreWebView2PermissionSettingCollectionView::Count failed ({profile:?}): {err}"
+                );
+                return Ok(());
+            }
+
+            for index in 0..count {
+                // SAFETY: `index < count` and `collection` is valid on the UI thread.
+                let Ok(setting) = (unsafe { collection.GetValueAtIndex(index) }) else {
+                    continue;
+                };
+
+                let mut raw_origin = PWSTR::null();
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+
+                // SAFETY: `setting` is a valid COM pointer; `take_pwstr` frees the CoTaskMem
+                // UTF-16 buffer returned by `PermissionOrigin`.
+                let origin = match unsafe { setting.PermissionOrigin(&raw mut raw_origin) } {
+                    Ok(()) => take_pwstr(raw_origin),
+                    Err(_) => {
+                        if !raw_origin.is_null() {
+                            let _ = take_pwstr(raw_origin);
+                        }
+                        continue;
+                    }
+                };
+                if unsafe { setting.PermissionKind(&raw mut kind) }.is_err() {
+                    continue;
+                }
+
+                if !should_reset_stored_profile_permission(&origin, kind.0) {
+                    continue;
+                }
+
+                let origin_hstring = HSTRING::from(origin.as_str());
+                let completed = SetPermissionStateCompletedHandler::create(Box::new(move |err| {
+                    if let Err(err) = err {
+                        eprintln!(
+                            "DuskBox: failed to purge stale profile permission ({profile:?}, kind={}): {err}",
+                            kind.0
+                        );
+                    }
+                    Ok(())
+                }));
+
+                // SAFETY: `profile4_for_cb` is valid on the UI thread, `origin_hstring` is a valid
+                // UTF-16 `HSTRING`, `kind` and `COREWEBVIEW2_PERMISSION_STATE_DEFAULT` are valid
+                // enum values, and `completed` is a valid COM callback handler.
+                if let Err(err) = unsafe {
+                    profile4_for_cb.SetPermissionState(
+                        kind,
+                        &origin_hstring,
+                        COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+                        &completed,
+                    )
+                } {
+                    eprintln!(
+                        "DuskBox: SetPermissionState(DEFAULT) failed while purging stale permission ({profile:?}, kind={}): {err}",
+                        kind.0
+                    );
+                }
+            }
+
+            Ok(())
+        },
+    ));
+
+    // SAFETY: `profile4` is valid on the UI thread and `handler` is a valid one-shot COM callback.
+    if let Err(err) = unsafe { profile4.GetNonDefaultPermissionSettings(&handler) } {
+        eprintln!("DuskBox: GetNonDefaultPermissionSettings failed ({profile:?}): {err}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,5 +1395,405 @@ mod tests {
                 non_offline.0
             );
         }
+    }
+
+    #[test]
+    fn permission_origin_validator_matches_only_exact_https_meta_origins() {
+        assert_eq!(PERMISSION_ALLOWLISTED_ORIGINS.len(), 5);
+        for valid in [
+            "https://www.messenger.com",
+            "https://www.messenger.com/",
+            "https://www.messenger.com/groupcall/ROOM:123?audio=1",
+            "https://WWW.MESSENGER.COM/videocall/123",
+            "https://messenger.com/call/42",
+            "https://www.facebook.com/messages/t/1",
+            "https://web.facebook.com/msgr_call/99",
+            "https://m.facebook.com/groupcall/abc",
+        ] {
+            assert!(
+                is_permission_allowlisted_uri(valid),
+                "expected permission allowlist match for {valid}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "about:blank",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/",
+            "http://www.messenger.com/",
+            "http://www.facebook.com/groupcall/123",
+            "https://www.messenger.com:8443/groupcall/123",
+            "https://www.messenger.com./groupcall/123",
+            "https://user@www.messenger.com/groupcall/123",
+            "https://user:pass@www.facebook.com/call/1",
+            "https://www.messenger.com.evil.com/groupcall/1",
+            "https://evil.com/?next=https://www.messenger.com",
+            "https://accountscenter.facebook.com/",
+            "https://accountscenter.meta.com/",
+            "https://auth.meta.com/",
+            "https://www.meta.com/",
+            "blob:https://www.messenger.com/550e8400-e29b-41d4-a716-446655440000",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !is_permission_allowlisted_uri(rejected),
+                "permission allowlist must reject {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permission_policy_enforces_per_profile_mic_cam_autoplay_and_denies_all_others() {
+        let meta_uri = "https://www.messenger.com/groupcall/ROOM:123";
+        let evil_uri = "https://evil.example.com/call";
+
+        let both_off = CallPermissions {
+            allow_microphone: false,
+            allow_camera: false,
+        };
+        let mic_only = CallPermissions {
+            allow_microphone: true,
+            allow_camera: false,
+        };
+        let cam_only = CallPermissions {
+            allow_microphone: false,
+            allow_camera: true,
+        };
+        let both_on = CallPermissions {
+            allow_microphone: true,
+            allow_camera: true,
+        };
+
+        // 1. Microphone follows allow_microphone strictly on allowlisted HTTPS Meta origins.
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_MICROPHONE, both_off),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_MICROPHONE, mic_only),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_MICROPHONE, cam_only),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_MICROPHONE, both_on),
+            PermissionDecision::Allow
+        );
+
+        // 2. Camera follows allow_camera strictly on allowlisted HTTPS Meta origins.
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_CAMERA, both_off),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_CAMERA, mic_only),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_CAMERA, cam_only),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_CAMERA, both_on),
+            PermissionDecision::Allow
+        );
+
+        // 3. Autoplay is allowed on verified HTTPS Meta origins even when mic & cam are off.
+        assert_eq!(
+            evaluate_permission_request(meta_uri, PERMISSION_KIND_AUTOPLAY, both_off),
+            PermissionDecision::Allow
+        );
+
+        // 4. All other permission kinds are ALWAYS explicitly denied, even on Meta origins with both_on.
+        for denied_kind in [
+            PERMISSION_KIND_UNKNOWN,
+            PERMISSION_KIND_GEOLOCATION,
+            PERMISSION_KIND_NOTIFICATIONS,
+            PERMISSION_KIND_OTHER_SENSORS,
+            PERMISSION_KIND_CLIPBOARD_READ,
+            PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+            PERMISSION_KIND_FILE_READ_WRITE,
+            PERMISSION_KIND_LOCAL_FONTS,
+            PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+            PERMISSION_KIND_WINDOW_MANAGEMENT,
+            13,
+            14,
+            999,
+        ] {
+            assert_eq!(
+                evaluate_permission_request(meta_uri, denied_kind, both_on),
+                PermissionDecision::Deny,
+                "permission kind {denied_kind} must always be denied on Meta origins"
+            );
+        }
+
+        // 5. Non-allowlisted origins are ALWAYS denied even for Microphone, Camera, and Autoplay.
+        for kind in [
+            PERMISSION_KIND_MICROPHONE,
+            PERMISSION_KIND_CAMERA,
+            PERMISSION_KIND_AUTOPLAY,
+            PERMISSION_KIND_GEOLOCATION,
+        ] {
+            assert_eq!(
+                evaluate_permission_request(evil_uri, kind, both_on),
+                PermissionDecision::Deny,
+                "non-allowlisted origin must be denied for permission kind {kind}"
+            );
+            assert_eq!(
+                evaluate_permission_request("about:blank", kind, both_on),
+                PermissionDecision::Deny,
+                "about:blank must be denied for permission kind {kind}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn permission_kind_constants_match_webview2_sdk_bindings() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+            COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+            COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+            COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+            COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+            COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION,
+            COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT,
+        };
+
+        assert_eq!(
+            PERMISSION_KIND_UNKNOWN,
+            COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_CAMERA,
+            COREWEBVIEW2_PERMISSION_KIND_CAMERA.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_GEOLOCATION,
+            COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_NOTIFICATIONS,
+            COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_OTHER_SENSORS,
+            COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_CLIPBOARD_READ,
+            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+            COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_FILE_READ_WRITE,
+            COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_AUTOPLAY,
+            COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_LOCAL_FONTS,
+            COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+            COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES.0
+        );
+        assert_eq!(
+            PERMISSION_KIND_WINDOW_MANAGEMENT,
+            COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT.0
+        );
+
+        // Source guard: WebView2 permission handler must never save ad-hoc prompt decisions into
+        // the profile and must always mark requests handled.
+        let prod_source = include_str!("platform_win.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(prod_source.contains("SetSavesInProfile(false)"));
+        assert!(prod_source.contains("SetHandled(true)"));
+        assert!(prod_source.contains("add_PermissionRequested"));
+        assert!(prod_source.contains("ICoreWebView2Profile4"));
+        assert!(prod_source.contains("SetPermissionState("));
+    }
+
+    #[test]
+    fn permission_origin_list_matches_meta_call_hosts_and_rejects_ports_userinfo_and_lookalikes() {
+        let expected_origins: Vec<String> = nav_gate::META_CALL_HOSTS
+            .iter()
+            .map(|host| format!("https://{host}"))
+            .collect();
+        let actual_origins: Vec<String> = PERMISSION_ALLOWLISTED_ORIGINS
+            .iter()
+            .map(|origin| (*origin).to_string())
+            .collect();
+        assert_eq!(actual_origins, expected_origins);
+
+        // Explicit default port :443, case variations across all 5 origins, and query/fragment pass.
+        for valid in [
+            "https://www.messenger.com:443/groupcall/1",
+            "https://MESSENGER.COM/call/1?a=1#b",
+            "https://WWW.FACEBOOK.COM:443/messages/t/1",
+            "https://Web.Facebook.Com/msgr_call/9",
+            "https://M.Facebook.Com/videocall/2#pip",
+        ] {
+            assert!(
+                is_permission_allowlisted_uri(valid),
+                "expected exact origin match for {valid}"
+            );
+        }
+
+        // Non-standard ports, password-only userinfo, trailing dots, and lookalike subdomains fail.
+        for rejected in [
+            "https://www.messenger.com:444/groupcall/1",
+            "https://www.messenger.com:0/groupcall/1",
+            "https://www.facebook.com:80/call/1",
+            "https://:secret@www.messenger.com/groupcall/1",
+            "https://user:pass@m.facebook.com/call/1",
+            "https://sub.www.messenger.com/groupcall/1",
+            "https://evilmessenger.com/groupcall/1",
+            "https://www.facebook.com.attacker.tld/call/1",
+            "https://web.facebook.com./call/1",
+        ] {
+            assert!(
+                !is_permission_allowlisted_uri(rejected),
+                "permission allowlist must reject {rejected:?}"
+            );
+            assert_eq!(
+                evaluate_permission_request(
+                    rejected,
+                    PERMISSION_KIND_MICROPHONE,
+                    CallPermissions {
+                        allow_microphone: true,
+                        allow_camera: true,
+                    }
+                ),
+                PermissionDecision::Deny,
+                "rejected URI must always deny mic: {rejected:?}"
+            );
+        }
+
+        // Negative and extreme out-of-range permission kinds fail closed even on valid origins.
+        let both_on = CallPermissions {
+            allow_microphone: true,
+            allow_camera: true,
+        };
+        for invalid_kind in [-1, i32::MIN, i32::MAX] {
+            assert_eq!(
+                evaluate_permission_request(
+                    "https://www.messenger.com/groupcall/1",
+                    invalid_kind,
+                    both_on
+                ),
+                PermissionDecision::Deny
+            );
+        }
+
+        // PermissionRequested closure must not capture controller/webview COM interfaces (prevents
+        // reference cycles when call-* windows close), and sync_profile_permissions must fall back
+        // to active call windows when needed.
+        let prod_source = include_str!("platform_win.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let sync_start = prod_source
+            .find("pub fn sync_profile_permissions(")
+            .unwrap_or_else(|| panic!("sync_profile_permissions must exist"));
+        let sync_end = prod_source[sync_start..]
+            .find("\n#[cfg(target_os = \"windows\")]\nstruct OwnedHkey")
+            .map_or(prod_source.len(), |off| sync_start + off);
+        let sync_slice = &prod_source[sync_start..sync_end];
+        assert!(
+            sync_slice.contains("app.get_webview_window(profile.window_label())")
+                && sync_slice.contains("active_call_windows()")
+                && sync_slice.contains("sync_webview2_profile_permissions("),
+            "sync_profile_permissions must target profile window with active_call_windows fallback"
+        );
+    }
+
+    #[test]
+    fn stale_profile_permission_purge_retains_only_managed_meta_call_entries() {
+        // Managed (allowlisted HTTPS Meta origin + Microphone/Camera/Autoplay) entries are synced
+        // directly and must NOT be reset to DEFAULT.
+        for origin in PERMISSION_ALLOWLISTED_ORIGINS {
+            for managed_kind in [
+                PERMISSION_KIND_MICROPHONE,
+                PERMISSION_KIND_CAMERA,
+                PERMISSION_KIND_AUTOPLAY,
+            ] {
+                assert!(
+                    !should_reset_stored_profile_permission(origin, managed_kind),
+                    "managed entry ({origin}, kind={managed_kind}) must not be reset to DEFAULT"
+                );
+            }
+
+            // Legacy v0.5.0 non-call permissions stored on Meta origins MUST be purged so they
+            // cannot silently bypass PermissionRequested.
+            for legacy_kind in [
+                PERMISSION_KIND_UNKNOWN,
+                PERMISSION_KIND_GEOLOCATION,
+                PERMISSION_KIND_NOTIFICATIONS,
+                PERMISSION_KIND_OTHER_SENSORS,
+                PERMISSION_KIND_CLIPBOARD_READ,
+                PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+                PERMISSION_KIND_FILE_READ_WRITE,
+                PERMISSION_KIND_LOCAL_FONTS,
+                PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+                PERMISSION_KIND_WINDOW_MANAGEMENT,
+            ] {
+                assert!(
+                    should_reset_stored_profile_permission(origin, legacy_kind),
+                    "stale non-call permission ({origin}, kind={legacy_kind}) must be purged"
+                );
+            }
+        }
+
+        // ANY permission stored for non-allowlisted or downgraded origins MUST be purged.
+        for non_allowlisted in [
+            "https://accountscenter.facebook.com",
+            "https://www.meta.com",
+            "https://evil.example.com",
+            "http://www.messenger.com",
+            "https://www.messenger.com:8443",
+            "http://tauri.localhost",
+            "",
+        ] {
+            for kind in [
+                PERMISSION_KIND_MICROPHONE,
+                PERMISSION_KIND_CAMERA,
+                PERMISSION_KIND_AUTOPLAY,
+                PERMISSION_KIND_NOTIFICATIONS,
+                PERMISSION_KIND_GEOLOCATION,
+            ] {
+                assert!(
+                    should_reset_stored_profile_permission(non_allowlisted, kind),
+                    "non-allowlisted stored permission ({non_allowlisted:?}, kind={kind}) must be purged"
+                );
+            }
+        }
+
+        // Source guard: startup sync must purge stale overrides via GetNonDefaultPermissionSettings
+        // and re-read live AppState permissions on the UI thread inside with_webview.
+        let prod_source = include_str!("platform_win.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(prod_source.contains("GetNonDefaultPermissionSettings"));
+        assert!(prod_source.contains("COREWEBVIEW2_PERMISSION_STATE_DEFAULT"));
     }
 }

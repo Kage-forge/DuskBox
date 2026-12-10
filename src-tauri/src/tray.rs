@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 use tauri_plugin_window_state::{AppHandleExt as WindowStateAppExt, StateFlags, WindowExt};
@@ -17,8 +17,10 @@ use crate::bubble::{
 use crate::bubble_win::{BubbleManager, BubbleRuntimeBridge};
 use crate::config::{self, AppConfig};
 use crate::nav_gate;
-use crate::platform_win::{self, MemoryTarget, TaskbarTheme};
-use crate::profile::{PRIMARY_TRAY_ID, PRIMARY_WINDOW_LABEL, ProfileId, SECONDARY_TRAY_ID};
+use crate::platform_win::{self, CallPermissions, MemoryTarget, TaskbarTheme};
+use crate::profile::{
+    CallWindowTracker, PRIMARY_TRAY_ID, PRIMARY_WINDOW_LABEL, ProfileId, SECONDARY_TRAY_ID,
+};
 
 /// Legacy alias retained for callers referring to Primary's window label.
 pub const MAIN_WINDOW_LABEL: &str = PRIMARY_WINDOW_LABEL;
@@ -36,6 +38,9 @@ pub const SECONDARY_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 const MENU_PRIMARY_TOGGLE_VISIBILITY: &str = "primary:toggle_visibility";
 const MENU_PRIMARY_TOGGLE_BUBBLE: &str = "primary:toggle_bubble";
 const MENU_PRIMARY_TOGGLE_SECONDARY: &str = "primary:toggle_secondary";
+const MENU_PRIMARY_CALL_PERMISSIONS: &str = "primary:call_permissions";
+const MENU_PRIMARY_ALLOW_MICROPHONE: &str = "primary:allow_microphone";
+const MENU_PRIMARY_ALLOW_CAMERA: &str = "primary:allow_camera";
 const MENU_PRIMARY_AUTOSTART: &str = "primary:autostart";
 const MENU_PRIMARY_SAFE_MODE: &str = "primary:safe_mode";
 const MENU_PRIMARY_RELOAD_MESSAGES: &str = "primary:reload_messages";
@@ -44,8 +49,18 @@ const MENU_PRIMARY_QUIT: &str = "primary:quit";
 
 const MENU_SECONDARY_TOGGLE_VISIBILITY: &str = "secondary:toggle_visibility";
 const MENU_SECONDARY_TOGGLE_BUBBLE: &str = "secondary:toggle_bubble";
+const MENU_SECONDARY_CALL_PERMISSIONS: &str = "secondary:call_permissions";
+const MENU_SECONDARY_ALLOW_MICROPHONE: &str = "secondary:allow_microphone";
+const MENU_SECONDARY_ALLOW_CAMERA: &str = "secondary:allow_camera";
 const MENU_SECONDARY_RELOAD_MESSAGES: &str = "secondary:reload_messages";
 const MENU_SECONDARY_DISABLE: &str = "secondary:disable";
+
+/// Distinguishes microphone vs camera toggles inside each profile's `Call Permissions` submenu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallMediaKind {
+    Microphone,
+    Camera,
+}
 
 const TRAY_PRIMARY_DARK_IDLE_PNG: &[u8] = include_bytes!("../icons/tray_dark_idle.png");
 const TRAY_PRIMARY_DARK_UNREAD_PNG: &[u8] = include_bytes!("../icons/tray_dark_unread.png");
@@ -88,6 +103,11 @@ pub struct ProfileState {
     unrestored_popover_cache_guard: AtomicBool,
     last_normal_bounds: Mutex<Option<(i32, i32, u32, u32)>>,
     bubble_menu_toggle: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    allow_microphone: AtomicBool,
+    allow_camera: AtomicBool,
+    mic_menu_toggle: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    cam_menu_toggle: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    call_windows: Mutex<CallWindowTracker>,
 }
 
 impl Default for ProfileState {
@@ -103,6 +123,11 @@ impl Default for ProfileState {
             unrestored_popover_cache_guard: AtomicBool::new(false),
             last_normal_bounds: Mutex::new(None),
             bubble_menu_toggle: Mutex::new(None),
+            allow_microphone: AtomicBool::new(false),
+            allow_camera: AtomicBool::new(false),
+            mic_menu_toggle: Mutex::new(None),
+            cam_menu_toggle: Mutex::new(None),
+            call_windows: Mutex::new(CallWindowTracker::default()),
         }
     }
 }
@@ -136,6 +161,94 @@ impl ProfileState {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    fn lock_mic_menu_toggle(&self) -> std::sync::MutexGuard<'_, Option<CheckMenuItem<tauri::Wry>>> {
+        match self.mic_menu_toggle.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_cam_menu_toggle(&self) -> std::sync::MutexGuard<'_, Option<CheckMenuItem<tauri::Wry>>> {
+        match self.cam_menu_toggle.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_call_windows(&self) -> std::sync::MutexGuard<'_, CallWindowTracker> {
+        match self.call_windows.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Returns this profile's live microphone & camera permission flags.
+    #[must_use]
+    pub fn call_permissions(&self) -> CallPermissions {
+        CallPermissions {
+            allow_microphone: self.allow_microphone.load(Ordering::Acquire),
+            allow_camera: self.allow_camera.load(Ordering::Acquire),
+        }
+    }
+
+    /// Updates this profile's cached call permission atomic flag.
+    pub fn set_call_permission_flag(&self, media: CallMediaKind, allowed: bool) {
+        match media {
+            CallMediaKind::Microphone => self.allow_microphone.store(allowed, Ordering::Release),
+            CallMediaKind::Camera => self.allow_camera.store(allowed, Ordering::Release),
+        }
+    }
+
+    fn set_call_permission_menu_toggles(
+        &self,
+        mic: Option<CheckMenuItem<tauri::Wry>>,
+        cam: Option<CheckMenuItem<tauri::Wry>>,
+    ) {
+        *self.lock_mic_menu_toggle() = mic;
+        *self.lock_cam_menu_toggle() = cam;
+    }
+
+    /// Synchronizes this profile's `Allow Microphone` / `Allow Camera` tray menu checkbox.
+    pub fn sync_call_permission_menu_checked(&self, media: CallMediaKind, enabled: bool) {
+        let guard = match media {
+            CallMediaKind::Microphone => self.lock_mic_menu_toggle(),
+            CallMediaKind::Camera => self.lock_cam_menu_toggle(),
+        };
+        if let Some(item) = guard.as_ref()
+            && let Err(err) = item.set_checked(enabled)
+        {
+            eprintln!("DuskBox: failed to sync Call Permissions menu checkbox ({media:?}): {err}");
+        }
+    }
+
+    /// Reconciles live call windows and allocates the next unique label for `profile`, returning
+    /// `None` if [`crate::profile::MAX_CALL_WINDOWS_PER_PROFILE`] windows are already open.
+    #[must_use]
+    pub fn try_allocate_call_window<F>(&self, profile: ProfileId, is_live: F) -> Option<String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut tracker = self.lock_call_windows();
+        tracker.retain_live(is_live);
+        tracker.try_allocate(profile)
+    }
+
+    /// Releases a managed call window label when its window is destroyed or fails to build.
+    pub fn release_call_window(&self, label: &str) -> bool {
+        self.lock_call_windows().release(label)
+    }
+
+    /// Returns a snapshot of currently tracked managed call window labels for this profile.
+    #[must_use]
+    pub fn active_call_windows(&self) -> Vec<String> {
+        self.lock_call_windows().active_labels()
+    }
+
+    /// Clears tracked managed call window labels after destroying them.
+    pub fn clear_call_windows(&self) {
+        self.lock_call_windows().clear();
     }
 
     /// Returns this profile's shared lock-free bubble runtime bridge.
@@ -289,6 +402,7 @@ impl ProfileState {
         self.allow_offline_fallback.store(false, Ordering::Release);
         self.lock_popover_geometry().reset();
         *self.lock_normal_bounds() = None;
+        self.clear_call_windows();
     }
 }
 
@@ -517,6 +631,13 @@ impl AppState {
         state
             .secondary_enabled
             .store(app_config.secondary_enabled, Ordering::Release);
+        for profile in ProfileId::ALL {
+            let prof = state.profile(profile);
+            prof.allow_microphone
+                .store(app_config.allow_microphone(profile), Ordering::Release);
+            prof.allow_camera
+                .store(app_config.allow_camera(profile), Ordering::Release);
+        }
         state.sync_snap_to_edge_bridges(app_config.bubble_snap_to_edge);
         state
     }
@@ -714,6 +835,10 @@ pub fn setup_primary_tray(
     }
 
     let autostart_enabled = platform_win::is_autostart_enabled();
+    let primary_perms = app
+        .try_state::<AppState>()
+        .map(|state| state.profile(ProfileId::Primary).call_permissions())
+        .unwrap_or_default();
 
     let toggle_item = MenuItem::with_id(
         app,
@@ -737,6 +862,29 @@ pub fn setup_primary_tray(
         true,
         secondary_enabled,
         None::<&str>,
+    )?;
+    let mic_item = CheckMenuItem::with_id(
+        app,
+        MENU_PRIMARY_ALLOW_MICROPHONE,
+        "Allow Microphone",
+        true,
+        primary_perms.allow_microphone,
+        None::<&str>,
+    )?;
+    let cam_item = CheckMenuItem::with_id(
+        app,
+        MENU_PRIMARY_ALLOW_CAMERA,
+        "Allow Camera",
+        true,
+        primary_perms.allow_camera,
+        None::<&str>,
+    )?;
+    let call_permissions_submenu = Submenu::with_id_and_items(
+        app,
+        MENU_PRIMARY_CALL_PERMISSIONS,
+        "Call Permissions",
+        true,
+        &[&mic_item, &cam_item],
     )?;
     let top_separator = PredefinedMenuItem::separator(app)?;
     let autostart_item = CheckMenuItem::with_id(
@@ -778,6 +926,7 @@ pub fn setup_primary_tray(
             &toggle_item,
             &bubble_item,
             &secondary_item,
+            &call_permissions_submenu,
             &top_separator,
             &autostart_item,
             &safe_mode_item,
@@ -790,9 +939,10 @@ pub fn setup_primary_tray(
 
     if let Some(state) = app.try_state::<AppState>() {
         state.set_secondary_menu_toggle(secondary_item.clone());
-        state
-            .profile(ProfileId::Primary)
-            .set_bubble_menu_toggle(Some(bubble_item.clone()));
+        let primary_state = state.profile(ProfileId::Primary);
+        primary_state.set_bubble_menu_toggle(Some(bubble_item.clone()));
+        primary_state
+            .set_call_permission_menu_toggles(Some(mic_item.clone()), Some(cam_item.clone()));
     }
 
     let initial_icon = Image::from_bytes(select_tray_icon_bytes(
@@ -802,6 +952,8 @@ pub fn setup_primary_tray(
     ))?;
     let bubble_handle = bubble_item.clone();
     let secondary_handle = secondary_item.clone();
+    let mic_handle = mic_item.clone();
+    let cam_handle = cam_item.clone();
     let autostart_handle = autostart_item.clone();
     let safe_mode_handle = safe_mode_item.clone();
 
@@ -826,6 +978,22 @@ pub fn setup_primary_tray(
                 });
                 crate::set_secondary_enabled(app, desired);
             }
+            MENU_PRIMARY_ALLOW_MICROPHONE => {
+                handle_call_permission_toggle(
+                    app,
+                    ProfileId::Primary,
+                    CallMediaKind::Microphone,
+                    &mic_handle,
+                );
+            }
+            MENU_PRIMARY_ALLOW_CAMERA => {
+                handle_call_permission_toggle(
+                    app,
+                    ProfileId::Primary,
+                    CallMediaKind::Camera,
+                    &cam_handle,
+                );
+            }
             MENU_PRIMARY_AUTOSTART => handle_autostart_toggle(app, &autostart_handle),
             MENU_PRIMARY_SAFE_MODE => {
                 let Some(state) = app.try_state::<AppState>() else {
@@ -847,6 +1015,7 @@ pub fn setup_primary_tray(
             MENU_PRIMARY_QUIT => {
                 cancel_all_low_memory_timers(app);
                 destroy_all_bubbles(app);
+                destroy_all_call_windows(app);
                 if app
                     .try_state::<AppState>()
                     .is_some_and(|state| state.any_protected_window_geometry())
@@ -887,11 +1056,14 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     let current_theme = platform_win::detect_taskbar_theme();
-    let (unread_count, secondary_bubble_enabled) =
-        app.try_state::<AppState>().map_or((0, false), |state| {
+    let (unread_count, secondary_bubble_enabled, secondary_perms) = app
+        .try_state::<AppState>()
+        .map_or((0, false, CallPermissions::default()), |state| {
+            let cfg = state.config_snapshot();
             (
                 state.profile(ProfileId::Secondary).unread_count(),
-                state.config_snapshot().bubble_enabled(ProfileId::Secondary),
+                cfg.bubble_enabled(ProfileId::Secondary),
+                state.profile(ProfileId::Secondary).call_permissions(),
             )
         });
     let has_unread = unread_count > 0;
@@ -910,6 +1082,29 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
         true,
         secondary_bubble_enabled,
         None::<&str>,
+    )?;
+    let mic_item = CheckMenuItem::with_id(
+        app,
+        MENU_SECONDARY_ALLOW_MICROPHONE,
+        "Allow Microphone",
+        true,
+        secondary_perms.allow_microphone,
+        None::<&str>,
+    )?;
+    let cam_item = CheckMenuItem::with_id(
+        app,
+        MENU_SECONDARY_ALLOW_CAMERA,
+        "Allow Camera",
+        true,
+        secondary_perms.allow_camera,
+        None::<&str>,
+    )?;
+    let call_permissions_submenu = Submenu::with_id_and_items(
+        app,
+        MENU_SECONDARY_CALL_PERMISSIONS,
+        "Call Permissions",
+        true,
+        &[&mic_item, &cam_item],
     )?;
     let reload_item = MenuItem::with_id(
         app,
@@ -932,6 +1127,7 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
         &[
             &toggle_item,
             &bubble_item,
+            &call_permissions_submenu,
             &reload_item,
             &separator,
             &disable_item,
@@ -939,9 +1135,10 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
     )?;
 
     if let Some(state) = app.try_state::<AppState>() {
-        state
-            .profile(ProfileId::Secondary)
-            .set_bubble_menu_toggle(Some(bubble_item.clone()));
+        let secondary_state = state.profile(ProfileId::Secondary);
+        secondary_state.set_bubble_menu_toggle(Some(bubble_item.clone()));
+        secondary_state
+            .set_call_permission_menu_toggles(Some(mic_item.clone()), Some(cam_item.clone()));
     }
 
     let initial_icon = Image::from_bytes(select_tray_icon_bytes(
@@ -950,6 +1147,8 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
         has_unread,
     ))?;
     let bubble_handle = bubble_item.clone();
+    let mic_handle = mic_item.clone();
+    let cam_handle = cam_item.clone();
 
     TrayIconBuilder::with_id(SECONDARY_TRAY_ID)
         .icon(initial_icon)
@@ -966,6 +1165,22 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
                         .is_none_or(|state| !state.bubbles().is_running(ProfileId::Secondary))
                 });
                 crate::set_bubble_enabled(app, ProfileId::Secondary, desired);
+            }
+            MENU_SECONDARY_ALLOW_MICROPHONE => {
+                handle_call_permission_toggle(
+                    app,
+                    ProfileId::Secondary,
+                    CallMediaKind::Microphone,
+                    &mic_handle,
+                );
+            }
+            MENU_SECONDARY_ALLOW_CAMERA => {
+                handle_call_permission_toggle(
+                    app,
+                    ProfileId::Secondary,
+                    CallMediaKind::Camera,
+                    &cam_handle,
+                );
             }
             MENU_SECONDARY_RELOAD_MESSAGES => reload_messages(app, ProfileId::Secondary),
             MENU_SECONDARY_DISABLE => crate::set_secondary_enabled(app, false),
@@ -989,9 +1204,9 @@ pub fn setup_secondary_tray(app: &AppHandle) -> tauri::Result<()> {
 /// Removes the Secondary tray icon if currently present.
 pub fn remove_secondary_tray(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        state
-            .profile(ProfileId::Secondary)
-            .set_bubble_menu_toggle(None);
+        let secondary_state = state.profile(ProfileId::Secondary);
+        secondary_state.set_bubble_menu_toggle(None);
+        secondary_state.set_call_permission_menu_toggles(None, None);
     }
     let _ = app.remove_tray_by_id(SECONDARY_TRAY_ID);
 }
@@ -1003,11 +1218,84 @@ pub fn destroy_all_bubbles(app: &AppHandle) {
     }
 }
 
+/// Destroys all active managed `call-*` popup windows belonging to `profile` so no hidden
+/// WebView2 process keeps microphone or camera handles open.
+pub fn destroy_call_windows_for_profile(app: &AppHandle, profile: ProfileId) {
+    let mut labels = app
+        .try_state::<AppState>()
+        .map(|state| state.profile(profile).active_call_windows())
+        .unwrap_or_default();
+
+    for label in app.webview_windows().into_keys() {
+        if ProfileId::call_owner_from_window_label(&label) == Some(profile)
+            && !labels.contains(&label)
+        {
+            labels.push(label);
+        }
+    }
+
+    for label in labels {
+        if let Some(window) = app.get_webview_window(&label)
+            && let Err(err) = window.destroy()
+        {
+            eprintln!("DuskBox: failed to destroy call window {label}: {err}");
+        }
+    }
+
+    if let Some(state) = app.try_state::<AppState>() {
+        state.profile(profile).clear_call_windows();
+    }
+}
+
+/// Destroys all active managed `call-*` popup windows across both profiles.
+pub fn destroy_all_call_windows(app: &AppHandle) {
+    for profile in ProfileId::ALL {
+        destroy_call_windows_for_profile(app, profile);
+    }
+}
+
 /// Removes all profile tray icons cleanly prior to process exit or installer handoff.
 pub fn remove_all_trays(app: &AppHandle) {
     for profile in ProfileId::ALL {
         let _ = app.remove_tray_by_id(profile.tray_id());
     }
+}
+
+fn handle_call_permission_toggle(
+    app: &AppHandle,
+    profile: ProfileId,
+    media: CallMediaKind,
+    item: &CheckMenuItem<tauri::Wry>,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        eprintln!("DuskBox: AppState unavailable when toggling Call Permissions ({profile:?})");
+        return;
+    };
+
+    let current = state.profile(profile).call_permissions();
+    let fallback = match media {
+        CallMediaKind::Microphone => !current.allow_microphone,
+        CallMediaKind::Camera => !current.allow_camera,
+    };
+    let desired = item.is_checked().unwrap_or(fallback);
+
+    state
+        .profile(profile)
+        .set_call_permission_flag(media, desired);
+    if let Err(err) = state.update_config(app, |cfg| match media {
+        CallMediaKind::Microphone => cfg.set_allow_microphone(profile, desired),
+        CallMediaKind::Camera => cfg.set_allow_camera(profile, desired),
+    }) {
+        eprintln!(
+            "DuskBox: failed to persist call permission ({profile:?}, {media:?}={desired}): {err}"
+        );
+    }
+
+    let updated_perms = state.profile(profile).call_permissions();
+    platform_win::sync_profile_permissions(app, profile, updated_perms);
+    state
+        .profile(profile)
+        .sync_call_permission_menu_checked(media, desired);
 }
 
 fn handle_autostart_toggle(_app: &AppHandle, item: &CheckMenuItem<tauri::Wry>) {
@@ -1040,11 +1328,13 @@ pub fn save_window_state_safely(app: &AppHandle) {
     }
 }
 
-/// Cancels all pending low-memory timers, destroys floating bubbles, and persists normal window
-/// geometry (when not protected by compact popover state) before updater exit.
+/// Cancels all pending low-memory timers, destroys floating bubbles and active call windows,
+/// and persists normal window geometry (when not protected by compact popover state) before
+/// updater exit.
 pub fn prepare_for_update_install(app: &AppHandle) {
     cancel_all_low_memory_timers(app);
     destroy_all_bubbles(app);
+    destroy_all_call_windows(app);
     save_window_state_safely(app);
 }
 
@@ -2785,9 +3075,51 @@ mod tests {
         let quit_block = &prod_tray[quit_start..quit_end];
         assert!(
             quit_block.contains("destroy_all_bubbles(app)")
+                && quit_block.contains("destroy_all_call_windows(app)")
                 && quit_block.contains("any_protected_window_geometry()"),
-            "Quit DuskBox must destroy bubbles and protect normal window-state when in popover mode"
+            "Quit DuskBox must destroy bubbles and call windows and protect normal window-state when in popover mode"
         );
+
+        let update_prep_start = prod_tray
+            .find("pub fn prepare_for_update_install(")
+            .unwrap_or_else(|| panic!("prepare_for_update_install must exist"));
+        let update_prep_end = prod_tray[update_prep_start..]
+            .find('}')
+            .map_or(prod_tray.len(), |off| update_prep_start + off + 1);
+        let update_prep_block = &prod_tray[update_prep_start..update_prep_end];
+        assert!(
+            update_prep_block.contains("destroy_all_bubbles(app)")
+                && update_prep_block.contains("destroy_all_call_windows(app)"),
+            "prepare_for_update_install must destroy bubbles and call windows before NSIS handoff"
+        );
+
+        // Both Primary and Secondary tray menus must expose the Call Permissions submenu.
+        let primary_tray_start = prod_tray
+            .find("pub fn setup_primary_tray(")
+            .unwrap_or_else(|| panic!("setup_primary_tray must exist"));
+        let secondary_tray_start = prod_tray
+            .find("pub fn setup_secondary_tray(")
+            .unwrap_or_else(|| panic!("setup_secondary_tray must exist"));
+        let remove_secondary_start = prod_tray
+            .find("pub fn remove_secondary_tray(")
+            .unwrap_or_else(|| panic!("remove_secondary_tray must exist"));
+        for (name, slice) in [
+            (
+                "Primary",
+                &prod_tray[primary_tray_start..secondary_tray_start],
+            ),
+            (
+                "Secondary",
+                &prod_tray[secondary_tray_start..remove_secondary_start],
+            ),
+        ] {
+            assert!(
+                slice.contains("\"Call Permissions\"")
+                    && slice.contains("\"Allow Microphone\"")
+                    && slice.contains("\"Allow Camera\""),
+                "{name} tray menu must include Call Permissions submenu with Allow Microphone and Allow Camera"
+            );
+        }
 
         // Native DuskBox / DuskBox [2] titles must never be overwritten by document.title updates.
         for (name, src) in [
@@ -2974,5 +3306,210 @@ mod tests {
         assert!(anchor_125.x + outer_125.width <= mon_125_work.right);
         assert!(anchor_125.y >= mon_125_work.top);
         assert!(anchor_125.y + outer_125.height <= mon_125_work.bottom);
+    }
+
+    #[test]
+    fn call_permissions_and_call_window_cap_remain_isolated_per_profile() {
+        let cfg = AppConfig {
+            secondary_enabled: true,
+            primary: config::ProfileBubbleConfig {
+                allow_microphone: true,
+                allow_camera: false,
+                ..config::ProfileBubbleConfig::default()
+            },
+            secondary: config::ProfileBubbleConfig {
+                allow_microphone: false,
+                allow_camera: true,
+                ..config::ProfileBubbleConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        let state = AppState::from_config(cfg);
+
+        assert_eq!(
+            state.profile(ProfileId::Primary).call_permissions(),
+            CallPermissions {
+                allow_microphone: true,
+                allow_camera: false,
+            }
+        );
+        assert_eq!(
+            state.profile(ProfileId::Secondary).call_permissions(),
+            CallPermissions {
+                allow_microphone: false,
+                allow_camera: true,
+            }
+        );
+
+        // Per-profile call window allocation cap (max 2) and release stay strictly isolated.
+        let p1 = state
+            .profile(ProfileId::Primary)
+            .try_allocate_call_window(ProfileId::Primary, |_| true);
+        let p2 = state
+            .profile(ProfileId::Primary)
+            .try_allocate_call_window(ProfileId::Primary, |_| true);
+        let p3 = state
+            .profile(ProfileId::Primary)
+            .try_allocate_call_window(ProfileId::Primary, |_| true);
+        assert_eq!(p1.as_deref(), Some("call-primary-1"));
+        assert_eq!(p2.as_deref(), Some("call-primary-2"));
+        assert_eq!(p3, None);
+
+        let s1 = state
+            .profile(ProfileId::Secondary)
+            .try_allocate_call_window(ProfileId::Secondary, |_| true);
+        assert_eq!(s1.as_deref(), Some("call-secondary-1"));
+
+        // Resetting Secondary runtime clears tracked call windows while preserving persisted mic/cam flags.
+        state.profile(ProfileId::Secondary).reset_runtime();
+        assert!(
+            state
+                .profile(ProfileId::Secondary)
+                .active_call_windows()
+                .is_empty()
+        );
+        assert_eq!(
+            state.profile(ProfileId::Secondary).call_permissions(),
+            CallPermissions {
+                allow_microphone: false,
+                allow_camera: true,
+            }
+        );
+        assert_eq!(
+            state.profile(ProfileId::Primary).active_call_windows(),
+            vec!["call-primary-1", "call-primary-2"]
+        );
+    }
+
+    #[test]
+    fn live_call_permission_toggles_and_popover_plus_call_teardown_preserve_primary_and_bounds() {
+        let state = AppState::from_config(AppConfig {
+            secondary_enabled: true,
+            primary: config::ProfileBubbleConfig {
+                bubble_enabled: true,
+                bubble_position: Some((1840, 320)),
+                allow_microphone: false,
+                allow_camera: false,
+            },
+            secondary: config::ProfileBubbleConfig {
+                bubble_enabled: true,
+                bubble_position: Some((1840, 392)),
+                allow_microphone: true,
+                allow_camera: false,
+            },
+            ..AppConfig::default()
+        });
+
+        // 1. Live mid-call permission toggles on Primary stay strictly isolated from Secondary.
+        state
+            .profile(ProfileId::Primary)
+            .set_call_permission_flag(CallMediaKind::Microphone, true);
+        assert_eq!(
+            state.profile(ProfileId::Primary).call_permissions(),
+            CallPermissions {
+                allow_microphone: true,
+                allow_camera: false,
+            }
+        );
+        assert_eq!(
+            state.profile(ProfileId::Secondary).call_permissions(),
+            CallPermissions {
+                allow_microphone: true,
+                allow_camera: false,
+            }
+        );
+        state
+            .profile(ProfileId::Primary)
+            .set_call_permission_flag(CallMediaKind::Microphone, false);
+        state
+            .profile(ProfileId::Primary)
+            .set_call_permission_flag(CallMediaKind::Camera, true);
+        assert_eq!(
+            state.profile(ProfileId::Primary).call_permissions(),
+            CallPermissions {
+                allow_microphone: false,
+                allow_camera: true,
+            }
+        );
+        assert_eq!(
+            state.profile(ProfileId::Secondary).call_permissions(),
+            CallPermissions {
+                allow_microphone: true,
+                allow_camera: false,
+            }
+        );
+
+        // 2. Both profiles enter Compact Popover Mode while also holding active call-* windows.
+        let primary_snap = NormalWindowSnapshot {
+            x: 100,
+            y: 80,
+            width: 1200,
+            height: 820,
+            maximized: true,
+        };
+        let secondary_snap = NormalWindowSnapshot {
+            x: 340,
+            y: 120,
+            width: 1100,
+            height: 760,
+            maximized: false,
+        };
+        assert!(
+            state
+                .profile(ProfileId::Primary)
+                .begin_compact_popover(primary_snap)
+        );
+        assert!(
+            state
+                .profile(ProfileId::Secondary)
+                .begin_compact_popover(secondary_snap)
+        );
+        let p_call = state
+            .profile(ProfileId::Primary)
+            .try_allocate_call_window(ProfileId::Primary, |_| true);
+        let s_call = state
+            .profile(ProfileId::Secondary)
+            .try_allocate_call_window(ProfileId::Secondary, |_| true);
+        assert_eq!(p_call.as_deref(), Some("call-primary-1"));
+        assert_eq!(s_call.as_deref(), Some("call-secondary-1"));
+        assert!(state.any_protected_window_geometry());
+
+        // 3. Disabling Secondary restores Secondary's hidden normal snapshot and clears Secondary's
+        //    call windows, while Primary's Compact Popover Mode geometry protection and active
+        //    call-primary-1 window remain completely untouched.
+        assert_eq!(
+            state
+                .profile(ProfileId::Secondary)
+                .prepare_hidden_normal_restore(),
+            Some(secondary_snap)
+        );
+        state.profile(ProfileId::Secondary).clear_call_windows();
+        state.profile(ProfileId::Secondary).reset_runtime();
+
+        assert!(
+            state
+                .profile(ProfileId::Secondary)
+                .active_call_windows()
+                .is_empty()
+        );
+        assert!(!state.profile(ProfileId::Secondary).is_compact_popover());
+        assert_eq!(
+            state.profile(ProfileId::Primary).active_call_windows(),
+            vec!["call-primary-1"]
+        );
+        assert!(state.profile(ProfileId::Primary).is_compact_popover());
+        assert!(
+            state.any_protected_window_geometry(),
+            "Primary compact popover must still block .window-state.json overwrite after Secondary disable"
+        );
+
+        // 4. Quitting while Primary's popover is hidden to tray and a call window is open still
+        //    keeps normal desktop geometry protected after destroying call windows.
+        assert!(state.profile(ProfileId::Primary).exit_popover_to_tray());
+        state.profile(ProfileId::Primary).clear_call_windows();
+        assert!(
+            state.any_protected_window_geometry(),
+            "Quit must still skip RunEvent::Exit save when popover normal bounds are protected"
+        );
     }
 }

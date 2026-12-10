@@ -34,6 +34,19 @@ const ALLOWLISTED_HOSTS: &[&str] = &[
 /// Hosts that apply Meta's outbound link-shim redirect (`/l.php?u=...`).
 const LINK_SHIM_HOSTS: &[&str] = &["l.messenger.com", "l.facebook.com", "lm.facebook.com"];
 
+/// Exact HTTPS hostnames permitted for Messenger/Facebook audio & video call popups and
+/// WebView2 media permissions.
+pub const META_CALL_HOSTS: &[&str] = &[
+    "www.messenger.com",
+    "messenger.com",
+    "www.facebook.com",
+    "web.facebook.com",
+    "m.facebook.com",
+];
+
+/// Segment-bounded call path prefixes shared by Messenger and Facebook web hosts.
+const ALLOWED_CALL_PATH_PREFIXES: &[&str] = &["/groupcall", "/videocall", "/call", "/msgr_call"];
+
 /// Allowed segment-bounded prefixes on `www.messenger.com` and `messenger.com`.
 const ALLOWED_MESSENGER_PATH_PREFIXES: &[&str] = &[
     "/t",
@@ -48,6 +61,9 @@ const ALLOWED_MESSENGER_PATH_PREFIXES: &[&str] = &[
     "/recover",
     "/device",
     "/groupcall",
+    "/videocall",
+    "/call",
+    "/msgr_call",
     "/messenger_media",
     "/privacy/consent",
     "/cookie",
@@ -63,6 +79,9 @@ const ALLOWED_FB_PATH_PREFIXES: &[&str] = &[
     "/device",
     "/x/oauth",
     "/groupcall",
+    "/videocall",
+    "/call",
+    "/msgr_call",
     "/messenger_media",
     "/privacy/consent",
     "/cookie",
@@ -193,6 +212,103 @@ pub fn decide_navigation_with_fallback(url: &Url, allow_offline_fallback: bool) 
 #[must_use]
 pub fn is_allowlisted_host(host: &str) -> bool {
     ALLOWLISTED_HOSTS.contains(&host)
+}
+
+/// Returns `true` strictly for exact `about:blank` (no query or fragment), used ONLY for
+/// Meta call popup opener handoffs (`window.open("")` / `window.open("about:blank")`).
+///
+/// Main and Secondary profile windows remain strictly fail-closed on `about:blank` via
+/// [`decide_navigation`].
+#[must_use]
+pub fn is_about_blank_url(url: &Url) -> bool {
+    url.scheme() == "about"
+        && url.path().eq_ignore_ascii_case("blank")
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// Returns `true` if `url` is a strict HTTPS Meta audio/video call URL on an allowlisted
+/// Messenger or Facebook host matching a segment-bounded call path prefix (`/groupcall`,
+/// `/videocall`, `/call`, or `/msgr_call`).
+#[must_use]
+pub fn is_meta_call_url(url: &Url) -> bool {
+    if url.scheme() != "https" || url.port().is_some() || !has_no_userinfo(url) {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    if raw_host.ends_with('.') || !META_CALL_HOSTS.contains(&raw_host) {
+        return false;
+    }
+    let path = url.path().to_ascii_lowercase();
+    ALLOWED_CALL_PATH_PREFIXES
+        .iter()
+        .any(|prefix| matches_path_prefix(&path, prefix))
+}
+
+/// Returns `true` when an `on_new_window` request from a profile window should spawn a
+/// DuskBox-managed `call-*` popup window (either a Meta call URL or an `about:blank`
+/// opener handoff from Messenger).
+#[must_use]
+pub fn is_call_popup_request(url: &Url) -> bool {
+    is_about_blank_url(url) || is_meta_call_url(url)
+}
+
+/// Fail-closed navigation policy for managed `call-*` popup windows.
+///
+/// Permits only initial `about:blank` opener handoffs and allowlisted HTTPS Meta call URLs,
+/// unwraps/routes non-call HTTP(S) links to the OS default browser, and blocks `tauri.localhost`,
+/// downgraded/spoofed allowlisted hosts, and all non-HTTP(S) schemes.
+#[must_use]
+pub fn decide_call_window_navigation(url: &Url) -> NavAction {
+    if is_about_blank_url(url) || is_meta_call_url(url) {
+        return NavAction::Allow;
+    }
+
+    let scheme = url.scheme();
+    if scheme != "https" && scheme != "http" {
+        return NavAction::Block;
+    }
+
+    let Some(raw_host) = url.host_str() else {
+        return NavAction::Block;
+    };
+    let canonical_host = raw_host.trim_end_matches('.');
+    if canonical_host.is_empty() {
+        return NavAction::Block;
+    }
+    let has_trailing_dot = raw_host.len() != canonical_host.len();
+
+    if canonical_host == LOCAL_FALLBACK_HOST {
+        return NavAction::Block;
+    }
+
+    if is_link_shim_host(canonical_host) {
+        if has_trailing_dot {
+            return NavAction::Block;
+        }
+        return unwrap_meta_link_shim(url);
+    }
+
+    if matches!(
+        canonical_host,
+        "www.facebook.com" | "web.facebook.com" | "m.facebook.com"
+    ) && is_link_shim_path(url.path())
+    {
+        if has_trailing_dot {
+            return NavAction::Block;
+        }
+        return unwrap_meta_link_shim(url);
+    }
+
+    if is_allowlisted_host(canonical_host)
+        && (has_trailing_dot || scheme != "https" || url.port().is_some() || !has_no_userinfo(url))
+    {
+        return NavAction::Block;
+    }
+
+    NavAction::OpenExternal(url.clone())
 }
 
 /// Returns `true` if `url` points strictly to DuskBox's bundled local offline fallback origin
@@ -406,14 +522,18 @@ fn evaluate_meta_web_path(url: &Url) -> NavAction {
 }
 
 fn matches_path_prefix(path: &str, prefix: &str) -> bool {
-    if !path.starts_with(prefix) {
+    let Some(rest) = path.strip_prefix(prefix) else {
         return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return true;
     }
-    match path.as_bytes().get(prefix.len()) {
-        None | Some(b'/') => true,
-        Some(b'.') => path[prefix.len()..].starts_with(".php"),
-        Some(_) => prefix.ends_with(".php"),
+    if !prefix.ends_with(".php")
+        && let Some(after_php) = rest.strip_prefix(".php")
+    {
+        return after_php.is_empty() || after_php.starts_with('/');
     }
+    false
 }
 
 #[cfg(test)]
@@ -829,6 +949,372 @@ mod tests {
                 decide_navigation(&url),
                 NavAction::OpenExternal(url),
                 "lookalike host {raw} must never be allowed in-app"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_segment_bounded_meta_call_routes_and_rejects_lookalikes() {
+        for host in META_CALL_HOSTS {
+            for path in [
+                "/groupcall",
+                "/groupcall/ROOM:123",
+                "/videocall",
+                "/videocall/incall/?peer_id=42",
+                "/call",
+                "/call/1234567890",
+                "/msgr_call",
+                "/msgr_call/session/abc",
+                "/CALL/UPPERCASE",
+            ] {
+                let raw = format!("https://{host}{path}");
+                let url = parse(&raw);
+                assert!(
+                    is_meta_call_url(&url),
+                    "expected is_meta_call_url == true for {raw}"
+                );
+                assert!(
+                    is_call_popup_request(&url),
+                    "expected is_call_popup_request == true for {raw}"
+                );
+                assert_eq!(
+                    decide_navigation(&url),
+                    NavAction::Allow,
+                    "expected main profile Allow for call route {raw}"
+                );
+                assert_eq!(
+                    decide_call_window_navigation(&url),
+                    NavAction::Allow,
+                    "expected call window Allow for call route {raw}"
+                );
+            }
+
+            // Segment-boundary lookalikes must never match call prefixes.
+            for lookalike in [
+                "/groupcall-evil",
+                "/videocall2",
+                "/call-spoof",
+                "/caller",
+                "/msgr_call_fake",
+            ] {
+                let raw = format!("https://{host}{lookalike}");
+                let url = parse(&raw);
+                assert!(
+                    !is_meta_call_url(&url),
+                    "lookalike must not match is_meta_call_url: {raw}"
+                );
+                assert!(
+                    !is_call_popup_request(&url),
+                    "lookalike must not match is_call_popup_request: {raw}"
+                );
+                assert_eq!(
+                    decide_navigation(&url),
+                    NavAction::OpenExternal(url.clone()),
+                    "lookalike must route externally on profile window: {raw}"
+                );
+                assert_eq!(
+                    decide_call_window_navigation(&url),
+                    NavAction::OpenExternal(url),
+                    "lookalike must route externally on call window: {raw}"
+                );
+            }
+        }
+
+        // Auth-only Meta hosts and non-Meta hosts are never call URLs.
+        for non_call_host in [
+            "https://accountscenter.meta.com/call/123",
+            "https://auth.meta.com/videocall/123",
+            "https://www.meta.com/groupcall/123",
+            "https://www.messenger.com.evil.com/groupcall/123",
+            "https://example.com/call/123",
+        ] {
+            let url = parse(non_call_host);
+            assert!(!is_meta_call_url(&url));
+            assert!(!is_call_popup_request(&url));
+        }
+
+        // Downgraded HTTP, non-default ports, trailing DNS dots, and userinfo fail closed.
+        for bad_call in [
+            "http://www.messenger.com/groupcall/ROOM:1",
+            "http://www.facebook.com/videocall/123",
+            "https://www.messenger.com:8443/call/123",
+            "https://www.messenger.com./msgr_call/123",
+            "https://user@www.messenger.com/groupcall/123",
+            "https://user:pass@www.facebook.com/call/123",
+        ] {
+            let url = parse(bad_call);
+            assert!(!is_meta_call_url(&url));
+            assert!(!is_call_popup_request(&url));
+            assert_eq!(
+                decide_navigation(&url),
+                NavAction::Block,
+                "expected Block on main window for {bad_call}"
+            );
+            assert_eq!(
+                decide_call_window_navigation(&url),
+                NavAction::Block,
+                "expected Block on call window for {bad_call}"
+            );
+        }
+    }
+
+    #[test]
+    fn about_blank_is_strictly_blocked_on_profile_windows_and_allowed_only_for_call_handoffs() {
+        let blank = parse("about:blank");
+        assert!(is_about_blank_url(&blank));
+        assert!(is_call_popup_request(&blank));
+        assert_eq!(decide_call_window_navigation(&blank), NavAction::Allow);
+
+        // Main and Secondary profile windows MUST remain strictly fail-closed on about:blank.
+        assert_eq!(decide_navigation(&blank), NavAction::Block);
+        assert_eq!(
+            decide_navigation_with_fallback(&blank, false),
+            NavAction::Block
+        );
+        assert_eq!(
+            decide_navigation_with_fallback(&blank, true),
+            NavAction::Block
+        );
+
+        // Non-blank about: URLs and query/fragment variants fail closed everywhere.
+        for bad_about in [
+            "about:srcdoc",
+            "about:settings",
+            "about:blank?x=1",
+            "about:blank#hash",
+        ] {
+            let url = parse(bad_about);
+            assert!(!is_about_blank_url(&url));
+            assert!(!is_call_popup_request(&url));
+            assert_eq!(decide_navigation(&url), NavAction::Block);
+            assert_eq!(decide_call_window_navigation(&url), NavAction::Block);
+        }
+    }
+
+    #[test]
+    fn call_window_navigation_routes_non_call_http_externally_and_blocks_dangerous_schemes() {
+        // Non-call HTTP(S) links inside call windows route to the OS browser.
+        for raw in [
+            "https://example.com/docs",
+            "http://example.org/info",
+            "https://www.messenger.com/t/12345",
+            "https://www.facebook.com/messages/t/12345",
+            "https://www.facebook.com/watch/?v=123",
+        ] {
+            let url = parse(raw);
+            assert_eq!(
+                decide_call_window_navigation(&url),
+                NavAction::OpenExternal(url),
+                "expected OpenExternal from call window for {raw}"
+            );
+        }
+
+        // Link shims inside call windows still unwrap safely to external target.
+        let shim = parse("https://l.messenger.com/l.php?u=https%3A%2F%2Fexample.com%2Fdoc&h=abc");
+        let unwrapped = parse("https://example.com/doc");
+        assert_eq!(
+            decide_call_window_navigation(&shim),
+            NavAction::OpenExternal(unwrapped)
+        );
+
+        // Adversarial link shims, tauri.localhost, and dangerous schemes fail closed in call windows.
+        for blocked in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,hi",
+            "blob:https://www.messenger.com/550e8400-e29b-41d4-a716-446655440000",
+            "mailto:user@example.com",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/updater.html",
+            "https://l.facebook.com/l.php?u=javascript%3Aalert(1)",
+            "https://www.facebook.com/%6c.php?u=file%3A%2F%2F%2FC%3A%2FWindows%2Fwin.ini",
+        ] {
+            let url = parse(blocked);
+            assert_eq!(
+                decide_call_window_navigation(&url),
+                NavAction::Block,
+                "expected Block in call window for {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_routes_handle_default_port_queries_fragments_and_reject_lookalike_hosts_and_paths() {
+        // Explicit default :443, uppercase host, trailing slash, and query+fragment combinations.
+        for valid in [
+            "https://www.messenger.com:443/groupcall/ROOM:123?audio=1#stage",
+            "https://WWW.MESSENGER.COM/videocall/?peer=9#active",
+            "https://messenger.com/call/#ringing",
+            "https://www.facebook.com:443/msgr_call/session/1?video=0#pip",
+            "https://web.facebook.com/groupcall/?thread=42",
+            "https://m.facebook.com/call/999?source=chat#top",
+        ] {
+            let url = parse(valid);
+            assert!(
+                is_meta_call_url(&url),
+                "expected is_meta_call_url == true for {valid}"
+            );
+            assert_eq!(decide_navigation(&url), NavAction::Allow);
+            assert_eq!(decide_call_window_navigation(&url), NavAction::Allow);
+        }
+
+        // Extra lookalike hosts, double-leading slashes, and segment-boundary lookalikes.
+        for non_call in [
+            "https://evilmessenger.com/groupcall/123",
+            "https://facebook.com.evil.com/videocall/123",
+            "https://www.messenger.com//groupcall/123",
+            "https://www.messenger.com/groupcall2",
+            "https://www.facebook.com/msgr_call2/session",
+            "https://web.facebook.com/call_spoof/123",
+            "https://m.facebook.com/videocall-external/123",
+        ] {
+            let url = parse(non_call);
+            assert!(
+                !is_meta_call_url(&url),
+                "non-call route must not match is_meta_call_url: {non_call}"
+            );
+            assert!(!is_call_popup_request(&url));
+            assert_eq!(
+                decide_call_window_navigation(&url),
+                NavAction::OpenExternal(url)
+            );
+        }
+
+        // Inside call windows, allowlisted non-call Meta routes open externally, while downgraded
+        // or spoofed allowlisted hosts fail closed (Block).
+        for external_from_call in [
+            "https://www.messenger.com/login/",
+            "https://accountscenter.meta.com/profiles",
+            "https://www.meta.com/login/",
+        ] {
+            let url = parse(external_from_call);
+            assert_eq!(
+                decide_call_window_navigation(&url),
+                NavAction::OpenExternal(url)
+            );
+        }
+        for blocked_from_call in [
+            "http://accountscenter.meta.com/",
+            "https://www.meta.com:8443/login/",
+            "https://www.messenger.com./t/123",
+            "https://user@www.facebook.com/messages/",
+            "https://l.messenger.com:8443/l.php?u=https%3A%2F%2Fexample.com",
+            "https://l.facebook.com./l.php?u=https%3A%2F%2Fexample.com",
+        ] {
+            let url = parse(blocked_from_call);
+            assert_eq!(
+                decide_call_window_navigation(&url),
+                NavAction::Block,
+                "spoofed/downgraded allowlisted host must Block in call window: {blocked_from_call}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_php_suffix_only_at_segment_boundary_for_call_and_distraction_routes() {
+        // Valid `.php` and `.php/...` call URLs remain allowed.
+        for host in META_CALL_HOSTS {
+            for valid_call in [
+                "/call.php",
+                "/call.php/",
+                "/call.php/123",
+                "/videocall.php",
+                "/videocall.php/incall/?peer=1",
+                "/groupcall.php",
+                "/groupcall.php/ROOM:1",
+                "/msgr_call.php/session",
+            ] {
+                let raw = format!("https://{host}{valid_call}");
+                let url = parse(&raw);
+                assert!(
+                    is_meta_call_url(&url),
+                    "expected valid .php call route to match is_meta_call_url: {raw}"
+                );
+                assert!(
+                    is_call_popup_request(&url),
+                    "expected valid .php call route to match is_call_popup_request: {raw}"
+                );
+                assert_eq!(
+                    decide_navigation(&url),
+                    NavAction::Allow,
+                    "expected Allow for valid .php call route {raw}"
+                );
+                assert_eq!(
+                    decide_call_window_navigation(&url),
+                    NavAction::Allow,
+                    "expected call-window Allow for valid .php call route {raw}"
+                );
+            }
+
+            // Lookalike `.php` suffixes must be rejected and routed externally.
+            for bad_call in [
+                "/call.php-evil",
+                "/call.php2",
+                "/call.php.evil",
+                "/videocall.php2",
+                "/videocall.php-evil",
+                "/groupcall.php-spoof",
+                "/msgr_call.php2/session",
+            ] {
+                let raw = format!("https://{host}{bad_call}");
+                let url = parse(&raw);
+                assert!(
+                    !is_meta_call_url(&url),
+                    "lookalike .php suffix must not match is_meta_call_url: {raw}"
+                );
+                assert!(
+                    !is_call_popup_request(&url),
+                    "lookalike .php suffix must not match is_call_popup_request: {raw}"
+                );
+                assert_eq!(
+                    decide_navigation(&url),
+                    NavAction::OpenExternal(url.clone()),
+                    "lookalike .php call suffix must route externally: {raw}"
+                );
+                assert_eq!(
+                    decide_call_window_navigation(&url),
+                    NavAction::OpenExternal(url),
+                    "lookalike .php call suffix must route externally in call window: {raw}"
+                );
+            }
+        }
+
+        // Valid `.php` and `.php/...` distraction-redirect paths redirect back to messages.
+        for valid_distraction in [
+            "https://www.facebook.com/home.php",
+            "https://www.facebook.com/home.php/",
+            "https://www.facebook.com/home.php/feed",
+            "https://www.facebook.com/home.php?sk=h_chr",
+            "https://web.facebook.com/home.php",
+            "https://m.facebook.com/home.php/123",
+            "https://www.facebook.com/watch.php",
+            "https://www.facebook.com/watch.php/123",
+        ] {
+            let url = parse(valid_distraction);
+            assert_eq!(
+                decide_navigation(&url),
+                NavAction::RedirectToMessages,
+                "expected RedirectToMessages for {valid_distraction}"
+            );
+        }
+
+        // Lookalike `.php` suffixes on distraction-redirect and auth paths must NOT match prefix.
+        for non_matching in [
+            "https://www.facebook.com/home.php-foo",
+            "https://www.facebook.com/home.php2",
+            "https://www.facebook.com/home.php.php",
+            "https://www.facebook.com/home.php.evil",
+            "https://m.facebook.com/home.php-foo",
+            "https://www.facebook.com/watch.php-evil",
+            "https://www.facebook.com/watch.php2",
+            "https://www.messenger.com/login.php-evil",
+            "https://www.facebook.com/login.php2",
+        ] {
+            let url = parse(non_matching);
+            assert_eq!(
+                decide_navigation(&url),
+                NavAction::OpenExternal(url),
+                "lookalike .php suffix must route externally: {non_matching}"
             );
         }
     }

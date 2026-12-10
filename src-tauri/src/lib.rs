@@ -11,7 +11,7 @@ pub mod updater;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::image::Image;
-use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::webview::{NewWindowFeatures, NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_window_state::{StateFlags, WindowExt};
@@ -19,7 +19,9 @@ use url::Url;
 
 use crate::config::AppConfig;
 use crate::nav_gate::{MESSENGER_URL, NavAction};
-use crate::profile::{PRIMARY_WINDOW_LABEL, ProfileId, SECONDARY_WINDOW_LABEL};
+use crate::profile::{
+    MAX_CALL_WINDOWS_PER_PROFILE, PRIMARY_WINDOW_LABEL, ProfileId, SECONDARY_WINDOW_LABEL,
+};
 use crate::tray::AppState;
 
 /// CLI flag passed by Windows autostart to launch DuskBox silently in the system tray.
@@ -61,14 +63,29 @@ pub const fn should_boot_bubble(config: &AppConfig, profile: ProfileId) -> bool 
     }
 }
 
-/// Pure side-effect plan for `on_new_window`; every branch denies unmanaged popups and
-/// strictly isolates navigation/redirects to the originating [`ProfileId`].
+/// Returns `true` ONLY for the two persistent profile windows (`"main"` and `"secondary"`),
+/// excluding managed `call-*` popups and `"updater"` from `tauri-plugin-window-state`.
+#[must_use]
+pub fn should_track_window_state(label: &str) -> bool {
+    matches!(label, PRIMARY_WINDOW_LABEL | SECONDARY_WINDOW_LABEL)
+}
+
+/// Pure side-effect plan for profile `on_new_window`; never allows unmanaged popups and
+/// strictly isolates call windows, navigation, and redirects to the originating [`ProfileId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NewWindowEffect {
+    CreateCallWindow { profile: ProfileId },
     NavigateProfile { profile: ProfileId, url: Url },
     RedirectToMessages(ProfileId),
     OpenExternal(Url),
     Block,
+}
+
+fn plan_profile_new_window_effect(profile: ProfileId, url: &Url) -> NewWindowEffect {
+    if nav_gate::is_call_popup_request(url) {
+        return NewWindowEffect::CreateCallWindow { profile };
+    }
+    plan_new_window_effect(profile, url, nav_gate::decide_navigation(url))
 }
 
 fn plan_new_window_effect(profile: ProfileId, url: &Url, action: NavAction) -> NewWindowEffect {
@@ -156,15 +173,216 @@ fn handle_navigation_decision(app: &AppHandle, profile: ProfileId, action: NavAc
     }
 }
 
-/// Handles `on_new_window` without ever spawning an unmanaged WebView2 popup, confining
-/// allowed navigations strictly to `profile`.
-fn handle_new_window_decision(
+fn handle_call_window_navigation(app: &AppHandle, url: &Url) -> bool {
+    match nav_gate::decide_call_window_navigation(url) {
+        NavAction::Allow => true,
+        NavAction::OpenExternal(target) => {
+            open_external_url(app, &target);
+            false
+        }
+        NavAction::RedirectToMessages | NavAction::Block => false,
+    }
+}
+
+fn handle_call_nested_new_window(app: &AppHandle, url: &Url) -> NewWindowResponse<tauri::Wry> {
+    if let NavAction::OpenExternal(target) = nav_gate::decide_call_window_navigation(url) {
+        open_external_url(app, &target);
+    }
+    // Nested popups inside call windows are always denied.
+    NewWindowResponse::Deny
+}
+
+const CALL_POPUP_DEFAULT_WIDTH: f64 = 1024.0;
+const CALL_POPUP_DEFAULT_HEIGHT: f64 = 720.0;
+const CALL_POPUP_MIN_WIDTH: f64 = 480.0;
+const CALL_POPUP_MIN_HEIGHT: f64 = 360.0;
+/// Conservative logical height allowance for native Win32 window chrome (title bar + frame) so
+/// clamping a popup's inner height against the monitor work area never centers the outer title bar
+/// above the work area's top edge.
+const CALL_POPUP_CHROME_HEIGHT: f64 = 48.0;
+
+/// Monitor work area expressed in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LogicalWorkArea {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+}
+
+fn monitor_logical_work_area(monitor: &tauri::Monitor) -> Option<LogicalWorkArea> {
+    let raw_scale = monitor.scale_factor();
+    let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+        raw_scale
+    } else {
+        1.0
+    };
+    let work = monitor.work_area();
+    let width = f64::from(work.size.width) / scale;
+    let height = f64::from(work.size.height) / scale;
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(LogicalWorkArea {
+        left: f64::from(work.position.x) / scale,
+        top: f64::from(work.position.y) / scale,
+        width,
+        height,
+    })
+}
+
+/// Computes safe logical `(inner_width, inner_height)` bounds for a `call-*` popup window.
+///
+/// - Falls back to `1024x720` when `requested` is absent, non-finite, or non-positive.
+/// - Preserves the `480x360` minimum when the target work area can accommodate it.
+/// - Clamps oversized dimensions against `work_area` (reserving `CALL_POPUP_CHROME_HEIGHT` for
+///   the Win32 title bar/frame) so centering can never push the title bar above `work_area.top`.
+#[must_use]
+fn clamp_call_popup_size(
+    requested: Option<(f64, f64)>,
+    work_area: Option<LogicalWorkArea>,
+) -> (f64, f64) {
+    let sanitize = |value: f64, fallback: f64| -> f64 {
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            fallback
+        }
+    };
+
+    let (raw_width, raw_height) = match requested {
+        Some((w, h)) => (
+            sanitize(w, CALL_POPUP_DEFAULT_WIDTH),
+            sanitize(h, CALL_POPUP_DEFAULT_HEIGHT),
+        ),
+        None => (CALL_POPUP_DEFAULT_WIDTH, CALL_POPUP_DEFAULT_HEIGHT),
+    };
+
+    let mut width = raw_width.max(CALL_POPUP_MIN_WIDTH);
+    let mut height = raw_height.max(CALL_POPUP_MIN_HEIGHT);
+
+    if let Some(area) = work_area
+        && area.width.is_finite()
+        && area.height.is_finite()
+        && area.width > 0.0
+        && area.height > 0.0
+    {
+        let max_inner_width = area.width.max(1.0);
+        let max_inner_height = (area.height - CALL_POPUP_CHROME_HEIGHT).max(1.0);
+        width = width.min(max_inner_width);
+        height = height.min(max_inner_height);
+    } else {
+        width = width.min(CALL_POPUP_DEFAULT_WIDTH);
+        height = height.min(CALL_POPUP_DEFAULT_HEIGHT);
+    }
+
+    (width, height)
+}
+
+/// Spawns a DuskBox-managed `call-primary-<seq>` or `call-secondary-<seq>` popup window sharing
+/// the caller profile's WebView2 environment (preserving `window.opener` and profile isolation)
+/// while enforcing the per-profile concurrent call window cap and fail-closed navigation/permission
+/// policies.
+fn spawn_call_popup_window(
+    app: &AppHandle,
+    profile: ProfileId,
+    features: NewWindowFeatures,
+) -> NewWindowResponse<tauri::Wry> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return NewWindowResponse::Deny;
+    };
+    if state.is_updating.load(Ordering::Acquire)
+        || (profile.is_secondary() && !state.secondary_enabled.load(Ordering::Acquire))
+    {
+        return NewWindowResponse::Deny;
+    }
+
+    let Some(label) = state
+        .profile(profile)
+        .try_allocate_call_window(profile, |active| app.get_webview_window(active).is_some())
+    else {
+        eprintln!(
+            "DuskBox: call window cap ({MAX_CALL_WINDOWS_PER_PROFILE}) reached for {profile:?}; denying popup"
+        );
+        return NewWindowResponse::Deny;
+    };
+
+    let Ok(blank_url) = Url::parse("about:blank") else {
+        state.profile(profile).release_call_window(&label);
+        return NewWindowResponse::Deny;
+    };
+
+    let nav_handle = app.clone();
+    let nested_handle = app.clone();
+
+    let target_monitor = app
+        .get_webview_window(profile.window_label())
+        .and_then(|window| window.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let work_area = target_monitor.as_ref().and_then(monitor_logical_work_area);
+    let requested_size = features.size().map(|size| (size.width, size.height));
+    let (clamped_width, clamped_height) = clamp_call_popup_size(requested_size, work_area);
+    let had_requested_position = features.position().is_some();
+
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank_url))
+        .title(profile.call_window_title())
+        .inner_size(1024.0, 720.0)
+        .min_inner_size(480.0, 360.0)
+        .center()
+        .prevent_overflow()
+        .disable_drag_drop_handler()
+        .window_features(features)
+        .inner_size(clamped_width, clamped_height)
+        .on_navigation(move |url| handle_call_window_navigation(&nav_handle, url))
+        .on_new_window(move |url, _features| handle_call_nested_new_window(&nested_handle, &url));
+
+    if let Some(area) = work_area {
+        builder = builder.position(area.left + area.width / 2.0, area.top + area.height / 2.0);
+    } else if had_requested_position {
+        builder = builder.position(0.0, 0.0);
+    }
+
+    if profile.is_secondary() {
+        match Image::from_bytes(tray::SECONDARY_WINDOW_ICON_PNG).and_then(|icon| builder.icon(icon))
+        {
+            Ok(updated) => builder = updated,
+            Err(err) => {
+                eprintln!("DuskBox: failed to apply Secondary icon to call window {label}: {err}");
+                state.profile(profile).release_call_window(&label);
+                return NewWindowResponse::Deny;
+            }
+        }
+    }
+
+    match builder.build() {
+        Ok(window) => {
+            if profile.is_secondary() {
+                platform_win::apply_secondary_window_tint(&window);
+            }
+            platform_win::install_permission_handler(&window, profile, false);
+            NewWindowResponse::Create { window }
+        }
+        Err(err) => {
+            eprintln!("DuskBox: failed to create call window {label}: {err}");
+            state.profile(profile).release_call_window(&label);
+            NewWindowResponse::Deny
+        }
+    }
+}
+
+/// Handles profile `on_new_window` without ever allowing unmanaged WebView2 popups, spawning
+/// managed `call-*` windows for Meta call popups and confining all other actions strictly to
+/// `profile`.
+fn handle_profile_new_window(
     app: &AppHandle,
     profile: ProfileId,
     url: &Url,
-    action: NavAction,
+    features: NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
-    match plan_new_window_effect(profile, url, action) {
+    match plan_profile_new_window_effect(profile, url) {
+        NewWindowEffect::CreateCallWindow {
+            profile: target_profile,
+        } => spawn_call_popup_window(app, target_profile, features),
         NewWindowEffect::NavigateProfile {
             profile: target_profile,
             url: allowed_url,
@@ -178,18 +396,18 @@ fn handle_new_window_decision(
                     allowed_url.host_str().unwrap_or("<none>")
                 );
             }
+            NewWindowResponse::Deny
         }
         NewWindowEffect::RedirectToMessages(target_profile) => {
             tray::redirect_to_facebook_messages(app, target_profile);
+            NewWindowResponse::Deny
         }
         NewWindowEffect::OpenExternal(target) => {
             open_external_url(app, &target);
+            NewWindowResponse::Deny
         }
-        NewWindowEffect::Block => {}
+        NewWindowEffect::Block => NewWindowResponse::Deny,
     }
-
-    // Security invariant: never allow unmanaged WebView2 popup windows.
-    NewWindowResponse::Deny
 }
 
 /// Builds and initializes a DuskBox WebView2 window for `profile` with isolated storage,
@@ -233,9 +451,8 @@ fn create_profile_window(
                 let action = nav_gate::decide_navigation_with_fallback(url, allow_fallback);
                 handle_navigation_decision(&nav_handle, profile, action)
             })
-            .on_new_window(move |url, _features| {
-                let action = nav_gate::decide_navigation(&url);
-                handle_new_window_decision(&popup_handle, profile, &url, action)
+            .on_new_window(move |url, features| {
+                handle_profile_new_window(&popup_handle, profile, &url, features)
             })
             .on_document_title_changed(move |window, title| {
                 let unread_count = unread::parse_unread_count(&title).unwrap_or(0);
@@ -267,6 +484,7 @@ fn create_profile_window(
     }
 
     platform_win::install_offline_navigation_handler(&window, profile);
+    platform_win::install_permission_handler(&window, profile, true);
 
     if start_minimized {
         // Restore size & monitor-checked position while keeping the window hidden.
@@ -643,10 +861,13 @@ fn apply_secondary_enabled(app_handle: AppHandle, enabled: bool) {
             s.bubbles().destroy_bubble(ProfileId::Secondary);
         }
 
-        // Remove the Secondary tray icon first so no clicks can target a tearing-down window,
-        // then destroy the window and wait (bounded) for `WindowEvent::Destroyed`.
+        // Remove the Secondary tray icon and destroy any active Secondary call windows first so
+        // no clicks can target a tearing-down window and no hidden WebView2 keeps mic/cam open,
+        // then destroy the Secondary profile window and wait (bounded) for `WindowEvent::Destroyed`.
+        tray::destroy_call_windows_for_profile(&app_handle, ProfileId::Secondary);
         tray::remove_secondary_tray(&app_handle);
         let _ = destroy_secondary_window_and_wait(&app_handle);
+        tray::destroy_call_windows_for_profile(&app_handle, ProfileId::Secondary);
         tray::remove_secondary_tray(&app_handle);
 
         // Reset transient runtime state AFTER window teardown and tray removal so late
@@ -664,6 +885,7 @@ fn apply_secondary_enabled(app_handle: AppHandle, enabled: bool) {
 /// guaranteeing that a live Secondary tray icon or floating bubble can never remain attached to
 /// a destroyed window.
 fn handle_secondary_window_destroyed(app: &AppHandle) {
+    tray::destroy_call_windows_for_profile(app, ProfileId::Secondary);
     tray::remove_secondary_tray(app);
 
     let Some(state) = app.try_state::<AppState>() else {
@@ -704,6 +926,7 @@ pub fn run() {
                 .skip_initial_state(PRIMARY_WINDOW_LABEL)
                 .skip_initial_state(SECONDARY_WINDOW_LABEL)
                 .with_denylist(&[updater::UPDATER_WINDOW_LABEL])
+                .with_filter(should_track_window_state)
                 .build(),
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -792,6 +1015,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let Some(call_owner) = ProfileId::call_owner_from_window_label(window.label()) {
+                if matches!(event, WindowEvent::Destroyed)
+                    && let Some(state) = window.try_state::<AppState>()
+                {
+                    state
+                        .profile(call_owner)
+                        .release_call_window(window.label());
+                }
+                return;
+            }
             let Some(profile) = ProfileId::from_window_label(window.label()) else {
                 return;
             };
@@ -900,10 +1133,12 @@ mod tests {
             primary: config::ProfileBubbleConfig {
                 bubble_enabled: true,
                 bubble_position: None,
+                ..config::ProfileBubbleConfig::default()
             },
             secondary: config::ProfileBubbleConfig {
                 bubble_enabled: true,
                 bubble_position: Some((1800, 420)),
+                ..config::ProfileBubbleConfig::default()
             },
             ..AppConfig::default()
         };
@@ -1353,12 +1588,15 @@ mod tests {
         assert!(
             prod_lib.contains("window.destroy()")
                 && prod_lib.contains("tray::restore_hidden_normal_geometry_before_destroy(")
+                && prod_lib.contains(
+                    "tray::destroy_call_windows_for_profile(&app_handle, ProfileId::Secondary)"
+                )
                 && prod_lib.contains("tray::remove_secondary_tray(&app_handle)")
                 && prod_lib.contains("s.bubbles().destroy_bubble(ProfileId::Secondary)")
                 && prod_lib
                     .contains("tray::cancel_low_memory_timer(&app_handle, ProfileId::Secondary)")
                 && prod_lib.contains("s.profile(ProfileId::Secondary).reset_runtime()"),
-            "disabling Secondary must restore hidden normal geometry before destroy, destroy its bubble and window, remove its tray, cancel its timer, and reset runtime state"
+            "disabling Secondary must restore hidden normal geometry before destroy, destroy its call windows, bubble, and window, remove its tray, cancel its timer, and reset runtime state"
         );
     }
 
@@ -1581,5 +1819,282 @@ mod tests {
         assert_eq!(rt.primary_unread, 7, "Primary state must remain untouched");
         assert!(!state.secondary_lifecycle().has_pending_toggle());
         assert!(!state.secondary_lifecycle().is_teardown_pending());
+    }
+
+    #[test]
+    fn profile_new_window_routes_call_popups_separately_from_chat_and_external_links() {
+        for profile in ProfileId::ALL {
+            for call_raw in [
+                "about:blank",
+                "https://www.messenger.com/groupcall/ROOM:123",
+                "https://messenger.com/videocall/456",
+                "https://www.facebook.com/call/789",
+                "https://web.facebook.com/msgr_call/abc",
+                "https://m.facebook.com/groupcall/def",
+            ] {
+                let url = Url::parse(call_raw)
+                    .unwrap_or_else(|err| panic!("call URL must parse ({call_raw}): {err}"));
+                assert_eq!(
+                    plan_profile_new_window_effect(profile, &url),
+                    NewWindowEffect::CreateCallWindow { profile },
+                    "expected managed call popup for {call_raw} on {profile:?}"
+                );
+            }
+
+            let chat_url = Url::parse("https://www.messenger.com/t/12345")
+                .unwrap_or_else(|err| panic!("chat URL must parse: {err}"));
+            assert_eq!(
+                plan_profile_new_window_effect(profile, &chat_url),
+                NewWindowEffect::NavigateProfile {
+                    profile,
+                    url: chat_url
+                }
+            );
+
+            let distraction = Url::parse("https://www.facebook.com/watch/?v=123")
+                .unwrap_or_else(|err| panic!("distraction URL must parse: {err}"));
+            assert_eq!(
+                plan_profile_new_window_effect(profile, &distraction),
+                NewWindowEffect::RedirectToMessages(profile)
+            );
+
+            let external = Url::parse("https://example.com/article")
+                .unwrap_or_else(|err| panic!("external URL must parse: {err}"));
+            assert_eq!(
+                plan_profile_new_window_effect(profile, &external),
+                NewWindowEffect::OpenExternal(external)
+            );
+
+            for blocked_raw in [
+                "javascript:alert(1)",
+                "http://tauri.localhost/",
+                "about:srcdoc",
+                "http://www.messenger.com/groupcall/ROOM:1",
+            ] {
+                let url = Url::parse(blocked_raw)
+                    .unwrap_or_else(|err| panic!("blocked URL must parse: {err}"));
+                assert_eq!(
+                    plan_profile_new_window_effect(profile, &url),
+                    NewWindowEffect::Block,
+                    "expected Block for {blocked_raw} on {profile:?}"
+                );
+            }
+        }
+
+        // Cross-profile isolation: Primary call popups never create Secondary call windows.
+        let blank = Url::parse("about:blank").unwrap_or_else(|err| panic!("{err}"));
+        assert_ne!(
+            plan_profile_new_window_effect(ProfileId::Primary, &blank),
+            plan_profile_new_window_effect(ProfileId::Secondary, &blank)
+        );
+    }
+
+    #[test]
+    fn window_state_filter_excludes_call_and_updater_windows_and_call_builder_enforces_security() {
+        assert!(should_track_window_state(PRIMARY_WINDOW_LABEL));
+        assert!(should_track_window_state(SECONDARY_WINDOW_LABEL));
+        for excluded in [
+            "call-primary-1",
+            "call-primary-2",
+            "call-secondary-1",
+            "call-secondary-99",
+            updater::UPDATER_WINDOW_LABEL,
+            "other",
+            "",
+        ] {
+            assert!(
+                !should_track_window_state(excluded),
+                "window-state filter must exclude {excluded:?}"
+            );
+        }
+
+        // Capabilities and global Tauri invariants: call-* windows receive zero Tauri capabilities.
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .unwrap_or_else(|err| panic!("tauri.conf.json must parse: {err}"));
+        assert_eq!(conf["app"]["withGlobalTauri"], serde_json::json!(false));
+
+        let prod_lib = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod_lib.contains(".with_filter(should_track_window_state)")
+                && prod_lib.contains(".with_denylist(&[updater::UPDATER_WINDOW_LABEL])"),
+            "window-state plugin must apply both with_denylist and with_filter"
+        );
+        assert!(
+            prod_lib.contains("NewWindowResponse::Create { window }")
+                && prod_lib.contains(".window_features(features)")
+                && prod_lib.contains("Url::parse(\"about:blank\")")
+                && prod_lib.contains(".title(profile.call_window_title())")
+                && prod_lib
+                    .contains("platform_win::install_permission_handler(&window, profile, true)")
+                && prod_lib
+                    .contains("platform_win::install_permission_handler(&window, profile, false)")
+                && prod_lib.contains("handle_call_nested_new_window"),
+            "call popup builder must share opener features, load about:blank, title strictly, attach permission handler, and deny nested popups"
+        );
+    }
+
+    #[test]
+    fn call_window_lifecycle_guards_apply_secondary_identity_and_deny_nested_popups() {
+        let prod_lib = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+
+        // 1. Call window event branch releases slots on WindowEvent::Destroyed without intercepting
+        //    CloseRequested (so user X and JS window.close() destroy cleanly).
+        let event_start = prod_lib
+            .find(".on_window_event(|window, event| {")
+            .unwrap_or_else(|| panic!("on_window_event handler must exist"));
+        let event_end = prod_lib[event_start..]
+            .find("ProfileId::from_window_label")
+            .map_or(prod_lib.len(), |off| event_start + off);
+        let call_event_branch = &prod_lib[event_start..event_end];
+        assert!(
+            call_event_branch.contains("ProfileId::call_owner_from_window_label(window.label())")
+                && call_event_branch.contains("WindowEvent::Destroyed")
+                && call_event_branch.contains("release_call_window(window.label())")
+                && !call_event_branch.contains("CloseRequested"),
+            "call-* window event branch must release slot on Destroyed and never prevent_close"
+        );
+
+        // 2. spawn_call_popup_window must reject popups during update install or disabled Secondary,
+        //    enforce fallback sizing/centering, release slots on build errors, and apply Secondary
+        //    Amber/Gold icon + DWM tint.
+        let spawn_start = prod_lib
+            .find("fn spawn_call_popup_window(")
+            .unwrap_or_else(|| panic!("spawn_call_popup_window must exist"));
+        let spawn_end = prod_lib[spawn_start..]
+            .find("fn handle_profile_new_window(")
+            .map_or(prod_lib.len(), |off| spawn_start + off);
+        let spawn_slice = &prod_lib[spawn_start..spawn_end];
+        assert!(
+            spawn_slice.contains("state.is_updating.load(Ordering::Acquire)")
+                && spawn_slice.contains("!state.secondary_enabled.load(Ordering::Acquire)")
+                && spawn_slice.contains(".inner_size(1024.0, 720.0)")
+                && spawn_slice.contains(".min_inner_size(480.0, 360.0)")
+                && spawn_slice.contains(".center()")
+                && spawn_slice.contains(".prevent_overflow()")
+                && spawn_slice.contains("clamp_call_popup_size(")
+                && spawn_slice.contains("tray::SECONDARY_WINDOW_ICON_PNG")
+                && spawn_slice.contains("platform_win::apply_secondary_window_tint(&window)")
+                && spawn_slice.contains("release_call_window(&label)"),
+            "spawn_call_popup_window must guard update/secondary state, clamp/prevent_overflow popup dimensions, enforce min/fallback size & Secondary identity, and release slots on failure"
+        );
+
+        // 3. Nested on_new_window inside call-* windows must unconditionally return Deny and only
+        //    route NavAction::OpenExternal to OS browser.
+        let nested_start = prod_lib
+            .find("fn handle_call_nested_new_window(")
+            .unwrap_or_else(|| panic!("handle_call_nested_new_window must exist"));
+        let nested_slice = &prod_lib[nested_start..spawn_start];
+        assert!(
+            nested_slice.contains("nav_gate::decide_call_window_navigation(url)")
+                && nested_slice.contains("NavAction::OpenExternal(target)")
+                && nested_slice.contains("NewWindowResponse::Deny")
+                && !nested_slice.contains("NewWindowResponse::Create"),
+            "nested new-window handler inside call-* windows must deny all nested popups"
+        );
+    }
+
+    #[test]
+    fn oversized_call_popup_dimensions_clamp_within_work_area_without_negative_top_edge() {
+        let primary_1080p = LogicalWorkArea {
+            left: 0.0,
+            top: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+        let laptop_hd_scaled = LogicalWorkArea {
+            left: 0.0,
+            top: 0.0,
+            width: 1092.8,
+            height: 574.4,
+        };
+        let secondary_offset = LogicalWorkArea {
+            left: -1920.0,
+            top: 100.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+
+        // Default fallback (1024x720) and normal requests pass through when they fit.
+        assert_eq!(
+            clamp_call_popup_size(None, Some(primary_1080p)),
+            (1024.0, 720.0)
+        );
+        assert_eq!(
+            clamp_call_popup_size(Some((900.0, 640.0)), Some(primary_1080p)),
+            (900.0, 640.0)
+        );
+
+        // Undersized requests respect the 480x360 minimum.
+        assert_eq!(
+            clamp_call_popup_size(Some((200.0, 120.0)), Some(primary_1080p)),
+            (480.0, 360.0)
+        );
+
+        // Non-finite and non-positive requests fall back cleanly to 1024x720.
+        assert_eq!(
+            clamp_call_popup_size(Some((f64::NAN, f64::INFINITY)), Some(primary_1080p)),
+            (1024.0, 720.0)
+        );
+        assert_eq!(
+            clamp_call_popup_size(Some((-800.0, 0.0)), Some(primary_1080p)),
+            (1024.0, 720.0)
+        );
+
+        // Oversized dimensions clamp cleanly inside every monitor work area so centering never
+        // produces a top-edge y coordinate above work_area.top (negative y on primary monitor).
+        for area in [primary_1080p, laptop_hd_scaled, secondary_offset] {
+            for oversized in [
+                (4000.0, 3000.0),
+                (1920.0, 1080.0),
+                (100_000.0, 100_000.0),
+                (f64::MAX, f64::MAX),
+            ] {
+                let (clamped_w, clamped_h) = clamp_call_popup_size(Some(oversized), Some(area));
+                let outer_h = clamped_h + CALL_POPUP_CHROME_HEIGHT;
+                let centered_x = area.left + (area.width - clamped_w) / 2.0;
+                let centered_y = area.top + (area.height - outer_h) / 2.0;
+
+                assert!(
+                    clamped_w <= area.width && outer_h <= area.height,
+                    "clamped size ({clamped_w}x{clamped_h} + chrome) must fit inside {area:?}"
+                );
+                assert!(
+                    centered_x >= area.left,
+                    "centered left edge ({centered_x}) must stay >= work_area.left ({})",
+                    area.left
+                );
+                assert!(
+                    centered_y >= area.top,
+                    "centered top edge ({centered_y}) must stay >= work_area.top ({}) so title bar is never pushed off-screen",
+                    area.top
+                );
+                if area.top >= 0.0 {
+                    assert!(
+                        centered_y >= 0.0,
+                        "primary/non-negative monitor must never produce negative y ({centered_y})"
+                    );
+                }
+            }
+        }
+
+        // Even the 1024x720 fallback clamps on compact high-DPI laptop work areas.
+        let (compact_w, compact_h) = clamp_call_popup_size(None, Some(laptop_hd_scaled));
+        assert_eq!(compact_w, 1024.0);
+        assert!(compact_h + CALL_POPUP_CHROME_HEIGHT <= laptop_hd_scaled.height);
+        let compact_y = laptop_hd_scaled.top
+            + (laptop_hd_scaled.height - (compact_h + CALL_POPUP_CHROME_HEIGHT)) / 2.0;
+        assert!(compact_y >= 0.0);
+
+        // Without monitor geometry, oversized requests cap to the safe 1024x720 ceiling.
+        assert_eq!(
+            clamp_call_popup_size(Some((5000.0, 5000.0)), None),
+            (1024.0, 720.0)
+        );
     }
 }

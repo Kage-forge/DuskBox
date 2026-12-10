@@ -20,16 +20,21 @@ const fn default_bubble_snap_to_edge() -> bool {
     true
 }
 
-/// Per-profile persisted floating bubble preferences.
+/// Per-profile persisted preferences (floating bubble and call media permissions).
 ///
-/// Defaults to `bubble_enabled = false` (opt-in, zero RAM when OFF) and `bubble_position = None`
-/// (places first-run bubbles in non-overlapping right-edge slots).
+/// Defaults to `bubble_enabled = false` (opt-in, zero RAM when OFF), `bubble_position = None`
+/// (places first-run bubbles in non-overlapping right-edge slots), `allow_microphone = false`,
+/// and `allow_camera = false` (privacy-first opt-in for calls).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProfileBubbleConfig {
     #[serde(default)]
     pub bubble_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bubble_position: Option<(i32, i32)>,
+    #[serde(default)]
+    pub allow_microphone: bool,
+    #[serde(default)]
+    pub allow_camera: bool,
 }
 
 /// Persisted DuskBox local preferences.
@@ -98,6 +103,28 @@ impl AppConfig {
     /// Saves physical screen coordinates for `profile`'s bubble.
     pub const fn set_bubble_position(&mut self, profile: ProfileId, pos: Option<(i32, i32)>) {
         self.profile_bubble_mut(profile).bubble_position = pos;
+    }
+
+    /// Returns whether microphone access is allowed for `profile` on allowlisted Meta origins.
+    #[must_use]
+    pub const fn allow_microphone(&self, profile: ProfileId) -> bool {
+        self.profile_bubble(profile).allow_microphone
+    }
+
+    /// Updates whether microphone access is allowed for `profile`.
+    pub const fn set_allow_microphone(&mut self, profile: ProfileId, allowed: bool) {
+        self.profile_bubble_mut(profile).allow_microphone = allowed;
+    }
+
+    /// Returns whether camera access is allowed for `profile` on allowlisted Meta origins.
+    #[must_use]
+    pub const fn allow_camera(&self, profile: ProfileId) -> bool {
+        self.profile_bubble(profile).allow_camera
+    }
+
+    /// Updates whether camera access is allowed for `profile`.
+    pub const fn set_allow_camera(&mut self, profile: ProfileId, allowed: bool) {
+        self.profile_bubble_mut(profile).allow_camera = allowed;
     }
 }
 
@@ -320,10 +347,14 @@ mod tests {
             primary: ProfileBubbleConfig {
                 bubble_enabled: true,
                 bubble_position: Some((-1850, 240)),
+                allow_microphone: true,
+                allow_camera: false,
             },
             secondary: ProfileBubbleConfig {
                 bubble_enabled: true,
                 bubble_position: Some((1840, 432)),
+                allow_microphone: false,
+                allow_camera: true,
             },
         };
         save_config_to_path(&path, &custom)
@@ -441,6 +472,7 @@ mod tests {
                 secondary: ProfileBubbleConfig {
                     bubble_enabled: true,
                     bubble_position: Some((1840, 432)),
+                    ..ProfileBubbleConfig::default()
                 },
                 ..AppConfig::default()
             };
@@ -544,5 +576,125 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v050_config_migrates_cleanly_with_call_permissions_defaulting_to_false() {
+        let dir = unique_test_dir("v050_disk_migration");
+        let path = config_file_path(&dir);
+        fs::create_dir_all(&dir)
+            .unwrap_or_else(|err| panic!("test dir creation must succeed: {err}"));
+
+        // Exact v0.5.0 config.json payload (no allow_microphone / allow_camera keys).
+        let v050_json = r#"{
+  "secondary_enabled": true,
+  "bubble_snap_to_edge": false,
+  "primary": {
+    "bubble_enabled": true,
+    "bubble_position": [1840, 320]
+  },
+  "secondary": {
+    "bubble_enabled": true,
+    "bubble_position": [1840, 392]
+  }
+}
+"#;
+        fs::write(&path, v050_json)
+            .unwrap_or_else(|err| panic!("v0.5.0 fixture write must succeed: {err}"));
+
+        let mut migrated = load_config_from_path(&path);
+        assert!(migrated.secondary_enabled);
+        assert!(!migrated.bubble_snap_to_edge);
+        assert!(migrated.bubble_enabled(ProfileId::Primary));
+        assert_eq!(
+            migrated.bubble_position(ProfileId::Primary),
+            Some((1840, 320))
+        );
+        assert!(migrated.bubble_enabled(ProfileId::Secondary));
+        assert_eq!(
+            migrated.bubble_position(ProfileId::Secondary),
+            Some((1840, 392))
+        );
+        // Privacy-first defaults: mic & camera MUST default to false for both profiles.
+        assert!(!migrated.allow_microphone(ProfileId::Primary));
+        assert!(!migrated.allow_camera(ProfileId::Primary));
+        assert!(!migrated.allow_microphone(ProfileId::Secondary));
+        assert!(!migrated.allow_camera(ProfileId::Secondary));
+
+        // Enabling Primary mic & Secondary camera persists independently without cross-bleed.
+        migrated.set_allow_microphone(ProfileId::Primary, true);
+        migrated.set_allow_camera(ProfileId::Secondary, true);
+        save_config_to_path(&path, &migrated)
+            .unwrap_or_else(|err| panic!("v0.6.0 config save must succeed: {err}"));
+
+        let reloaded = load_config_from_path(&path);
+        assert!(reloaded.allow_microphone(ProfileId::Primary));
+        assert!(!reloaded.allow_camera(ProfileId::Primary));
+        assert!(!reloaded.allow_microphone(ProfileId::Secondary));
+        assert!(reloaded.allow_camera(ProfileId::Secondary));
+
+        // Type-confused call permission values fail closed.
+        for bad in [
+            r#"{"primary": {"allow_microphone": "true"}}"#,
+            r#"{"primary": {"allow_camera": 1}}"#,
+            r#"{"secondary": {"allow_microphone": null}}"#,
+            r#"{"secondary": {"allow_camera": "yes"}}"#,
+        ] {
+            assert!(
+                parse_config(bad).is_err(),
+                "type-confused call permission JSON must fail parsing: {bad:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v040_and_v050_migrations_preserve_all_legacy_fields_and_default_call_permissions_false() {
+        // v0.4.0 config with secondary_enabled=true defaults all bubble & call-permission fields safely.
+        let v040 = parse_config(r#"{"secondary_enabled": true}"#)
+            .unwrap_or_else(|err| panic!("v0.4.0 config must parse: {err}"));
+        assert!(v040.secondary_enabled);
+        assert!(v040.bubble_snap_to_edge);
+        for profile in ProfileId::ALL {
+            assert!(!v040.bubble_enabled(profile));
+            assert_eq!(v040.bubble_position(profile), None);
+            assert!(!v040.allow_microphone(profile));
+            assert!(!v040.allow_camera(profile));
+        }
+
+        // v0.5.0 config with secondary_enabled=false and negative multi-monitor bubble coords
+        // preserves every v0.5.0 field while defaulting mic & camera to false.
+        let v050_disabled_sec = parse_config(
+            r#"{
+  "secondary_enabled": false,
+  "bubble_snap_to_edge": true,
+  "primary": {
+    "bubble_enabled": false,
+    "bubble_position": [-1800, 250]
+  },
+  "secondary": {
+    "bubble_enabled": true,
+    "bubble_position": [1840, 410]
+  }
+}"#,
+        )
+        .unwrap_or_else(|err| panic!("v0.5.0 config must parse: {err}"));
+        assert!(!v050_disabled_sec.secondary_enabled);
+        assert!(v050_disabled_sec.bubble_snap_to_edge);
+        assert!(!v050_disabled_sec.bubble_enabled(ProfileId::Primary));
+        assert_eq!(
+            v050_disabled_sec.bubble_position(ProfileId::Primary),
+            Some((-1800, 250))
+        );
+        assert!(v050_disabled_sec.bubble_enabled(ProfileId::Secondary));
+        assert_eq!(
+            v050_disabled_sec.bubble_position(ProfileId::Secondary),
+            Some((1840, 410))
+        );
+        for profile in ProfileId::ALL {
+            assert!(!v050_disabled_sec.allow_microphone(profile));
+            assert!(!v050_disabled_sec.allow_camera(profile));
+        }
     }
 }
