@@ -75,6 +75,7 @@ You can check the file fingerprint (SHA-256) on the [Releases](https://github.co
 ## For Security Reviewers and Developers
 
 * Read [SECURITY.md](./SECURITY.md) for our security model, build steps, and vulnerability reporting policy.
+* Read our [Privacy Policy](https://github.com/Kage-forge/DuskBox/blob/main/PRIVACY.md) for details on local storage, call permissions, and zero tracking.
 * Read [LICENSE](./LICENSE) for the full **GPL-3.0-only** license.
 
 ## Support
